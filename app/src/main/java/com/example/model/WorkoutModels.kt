@@ -52,6 +52,7 @@ data class WorkoutSession(
     val durationMin: Int,
     val distanceKm: Double? = null,
     val avgHr: Int? = null,
+    val caloriesKcal: Int? = null,
     val rpe: Int,
     val notes: String? = null,
     val dumbbellItems: List<DumbbellItem> = emptyList()

@@ -7,8 +7,12 @@ import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.emptyPreferences
 import androidx.datastore.preferences.core.intPreferencesKey
+import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import com.example.data.local.WorkoutDatabase
+import com.example.data.local.WorkoutEntityMapper
+import com.example.data.local.WorkoutSessionDao
 import com.example.domain.DateTimeHelper
 import com.example.model.WorkoutSession
 import com.example.ui.theme.AppThemeMode
@@ -17,8 +21,12 @@ import com.squareup.moshi.Types
 import com.squareup.moshi.kotlin.reflect.KotlinJsonAdapterFactory
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
 private val Context.workoutDataStore: DataStore<Preferences> by preferencesDataStore(
     name = "anti_mager_coach_prefs"
@@ -30,13 +38,30 @@ data class ReminderSettings(
     val minute: Int = 30
 )
 
-class WorkoutRepository(private val context: Context) {
+data class HealthSyncMetadata(
+    val lastSyncMillis: Long? = null,
+    val fullHistoryCompleted: Boolean = false,
+    val changesToken: String? = null
+)
 
-    private val sessionsJsonKey = stringPreferencesKey("workout_sessions_json")
+class WorkoutRepository(
+    private val context: Context,
+    private val workoutDao: WorkoutSessionDao = WorkoutDatabase.getInstance(context).workoutSessionDao()
+) {
+
+    private val legacySessionsJsonKey = stringPreferencesKey("workout_sessions_json")
+    private val migratedToRoomKey = booleanPreferencesKey("migrated_sessions_to_room_v1")
     private val themeModeKey = stringPreferencesKey("app_theme_mode")
     private val reminderEnabledKey = booleanPreferencesKey("daily_reminder_enabled")
     private val reminderHourKey = intPreferencesKey("daily_reminder_hour")
     private val reminderMinuteKey = intPreferencesKey("daily_reminder_minute")
+    private val lastHealthSyncMillisKey = longPreferencesKey("health_last_auto_sync_millis")
+    private val healthFullHistorySyncedKey = booleanPreferencesKey("health_full_history_synced_v1")
+    private val healthChangesTokenKey = stringPreferencesKey("health_changes_token_v1")
+
+    private val migrationMutex = Mutex()
+    @Volatile
+    private var migrationChecked = false
 
     private val moshi: Moshi = Moshi.Builder()
         .addLast(KotlinJsonAdapterFactory())
@@ -66,6 +91,40 @@ class WorkoutRepository(private val context: Context) {
             )
         }
 
+    val lastHealthSyncMillisFlow: Flow<Long?> = safePreferencesFlow
+        .map { preferences ->
+            preferences[lastHealthSyncMillisKey]?.takeIf { it > 0L }
+        }
+
+    suspend fun getHealthSyncMetadata(): HealthSyncMetadata {
+        val prefs = safePreferencesFlow.first()
+        return HealthSyncMetadata(
+            lastSyncMillis = prefs[lastHealthSyncMillisKey]?.takeIf { it > 0L },
+            fullHistoryCompleted = prefs[healthFullHistorySyncedKey] ?: false,
+            changesToken = prefs[healthChangesTokenKey]?.takeIf { it.isNotBlank() }
+        )
+    }
+
+    suspend fun updateHealthSyncMetadata(
+        lastSyncMillis: Long,
+        fullHistoryCompleted: Boolean? = null,
+        changesToken: String? = null
+    ) {
+        context.workoutDataStore.edit { prefs ->
+            prefs[lastHealthSyncMillisKey] = lastSyncMillis
+            if (fullHistoryCompleted != null) {
+                prefs[healthFullHistorySyncedKey] = fullHistoryCompleted
+            }
+            if (changesToken != null) {
+                if (changesToken.isBlank()) {
+                    prefs.remove(healthChangesTokenKey)
+                } else {
+                    prefs[healthChangesTokenKey] = changesToken
+                }
+            }
+        }
+    }
+
     suspend fun setThemeMode(mode: AppThemeMode) {
         context.workoutDataStore.edit { prefs ->
             prefs[themeModeKey] = mode.storageKey
@@ -81,108 +140,145 @@ class WorkoutRepository(private val context: Context) {
     }
 
     /**
-     * Emits all locally stored sessions sorted newest-first.
-     * Starts strictly empty on fresh install (never inserts dummy data).
+     * One-time seamless migration of legacy DataStore workout sessions into Room so users
+     * upgrading from v1.1.x keep all their existing sessions without losing a single record.
      */
-    val sessionsFlow: Flow<List<WorkoutSession>> = safePreferencesFlow
-        .map { preferences ->
-            val rawJson = preferences[sessionsJsonKey]
-            if (rawJson.isNullOrBlank()) {
-                emptyList()
-            } else {
-                parseSessionsSafely(rawJson)
+    private suspend fun ensureMigratedFromLegacyDataStore() {
+        if (migrationChecked) return
+        migrationMutex.withLock {
+            if (migrationChecked) return
+            try {
+                val prefs = safePreferencesFlow.first()
+                val alreadyMigrated = prefs[migratedToRoomKey] ?: false
+                if (!alreadyMigrated) {
+                    val legacyRaw = prefs[legacySessionsJsonKey]
+                    val legacySessions = parseSessionsSafely(legacyRaw)
+                    if (legacySessions.isNotEmpty()) {
+                        for (session in legacySessions) {
+                            val entity = WorkoutEntityMapper.toEntity(session)
+                            val existingByHc = entity.healthConnectId?.let {
+                                workoutDao.findByHealthConnectId(it)
+                            }
+                            if (existingByHc == null) {
+                                workoutDao.insertIgnore(entity)
+                            }
+                        }
+                    }
+                    context.workoutDataStore.edit { editPrefs ->
+                        editPrefs[migratedToRoomKey] = true
+                    }
+                }
+            } catch (_: Exception) {
+                // Non-fatal: Room remains usable even if legacy DataStore cannot be read
+            } finally {
+                migrationChecked = true
             }
-        }
-
-    suspend fun addSession(session: WorkoutSession) {
-        context.workoutDataStore.edit { prefs ->
-            val current = parseSessionsSafely(prefs[sessionsJsonKey])
-            val updated = (listOf(session) + current)
-                .distinctBy { it.id }
-                .sortedByDescending { DateTimeHelper.parseIsoToMillis(it.startedAtIso) ?: 0L }
-            prefs[sessionsJsonKey] = sessionListAdapter.toJson(updated)
-        }
-    }
-
-    suspend fun updateSession(updated: WorkoutSession) {
-        context.workoutDataStore.edit { prefs ->
-            val current = parseSessionsSafely(prefs[sessionsJsonKey])
-            val replaced = current.map { existing ->
-                if (existing.id == updated.id) updated else existing
-            }.sortedByDescending { DateTimeHelper.parseIsoToMillis(it.startedAtIso) ?: 0L }
-            prefs[sessionsJsonKey] = sessionListAdapter.toJson(replaced)
-        }
-    }
-
-    suspend fun deleteSession(sessionId: String) {
-        context.workoutDataStore.edit { prefs ->
-            val current = parseSessionsSafely(prefs[sessionsJsonKey])
-            val updated = current.filterNot { it.id == sessionId }
-            prefs[sessionsJsonKey] = sessionListAdapter.toJson(updated)
         }
     }
 
     /**
-     * Inserts newly synced sessions and updates existing ones matched by `externalId`
-     * (preserving user-edited RPE/notes if already present). Returns count of newly inserted sessions.
+     * Emits all locally stored Room sessions sorted newest-first.
+     * Starts strictly empty on fresh install (never inserts dummy data).
+     */
+    val sessionsFlow: Flow<List<WorkoutSession>> = flow {
+        ensureMigratedFromLegacyDataStore()
+        emitAll(
+            workoutDao.observeAllSessions().map { entities ->
+                entities.map { WorkoutEntityMapper.toDomain(it) }
+            }
+        )
+    }
+
+    suspend fun getAllSessionsOnce(): List<WorkoutSession> {
+        ensureMigratedFromLegacyDataStore()
+        return workoutDao.getAllSessionsOnce().map { WorkoutEntityMapper.toDomain(it) }
+    }
+
+    suspend fun addSession(session: WorkoutSession) {
+        ensureMigratedFromLegacyDataStore()
+        val entity = WorkoutEntityMapper.toEntity(session)
+        val existingByHc = entity.healthConnectId?.let { workoutDao.findByHealthConnectId(it) }
+        if (existingByHc != null) {
+            workoutDao.upsertSession(entity.copy(id = existingByHc.id))
+        } else {
+            workoutDao.upsertSession(entity)
+        }
+    }
+
+    suspend fun updateSession(updated: WorkoutSession) {
+        ensureMigratedFromLegacyDataStore()
+        workoutDao.upsertSession(WorkoutEntityMapper.toEntity(updated))
+    }
+
+    suspend fun deleteSession(sessionId: String) {
+        ensureMigratedFromLegacyDataStore()
+        workoutDao.deleteById(sessionId)
+    }
+
+    /**
+     * Inserts newly synced sessions and updates existing ones matched by unique `healthConnectId`
+     * (`externalId`) or `id`, preserving user-edited RPE/notes if already present.
+     * Returns count of newly inserted sessions.
      */
     suspend fun upsertSyncedSessions(syncedSessions: List<WorkoutSession>): Int {
         if (syncedSessions.isEmpty()) return 0
+        ensureMigratedFromLegacyDataStore()
         var newInsertedCount = 0
 
-        context.workoutDataStore.edit { prefs ->
-            val current = parseSessionsSafely(prefs[sessionsJsonKey]).toMutableList()
+        for (incoming in syncedSessions) {
+            val hcId = incoming.externalId?.trim()?.takeIf { it.isNotEmpty() }
+            val existingEntity = (hcId?.let { workoutDao.findByHealthConnectId(it) })
+                ?: workoutDao.findById(incoming.id)
 
-            for (incoming in syncedSessions) {
-                val extId = incoming.externalId?.takeIf { it.isNotBlank() }
-                val existingIndex = current.indexOfFirst { existing ->
-                    (extId != null && existing.externalId == extId) || existing.id == incoming.id
-                }
-
-                if (existingIndex >= 0) {
-                    val existing = current[existingIndex]
-                    current[existingIndex] = existing.copy(
-                        durationMin = incoming.durationMin,
-                        distanceKm = incoming.distanceKm ?: existing.distanceKm,
-                        avgHr = incoming.avgHr ?: existing.avgHr,
-                        notes = existing.notes ?: incoming.notes
-                    )
-                } else {
-                    current.add(incoming)
+            if (existingEntity != null) {
+                val merged = existingEntity.copy(
+                    healthConnectId = existingEntity.healthConnectId ?: hcId,
+                    durationMin = incoming.durationMin.coerceIn(1, 1440),
+                    distanceKm = incoming.distanceKm ?: existingEntity.distanceKm,
+                    avgHr = incoming.avgHr ?: existingEntity.avgHr,
+                    caloriesKcal = incoming.caloriesKcal ?: existingEntity.caloriesKcal,
+                    notes = existingEntity.notes ?: incoming.notes
+                )
+                workoutDao.upsertSession(merged)
+            } else {
+                val insertedRowId = workoutDao.insertIgnore(WorkoutEntityMapper.toEntity(incoming))
+                if (insertedRowId != -1L) {
                     newInsertedCount++
                 }
             }
-
-            val sorted = current.sortedByDescending {
-                DateTimeHelper.parseIsoToMillis(it.startedAtIso) ?: 0L
-            }
-            prefs[sessionsJsonKey] = sessionListAdapter.toJson(sorted)
         }
 
         return newInsertedCount
     }
 
     suspend fun clearAllSessions() {
-        context.workoutDataStore.edit { prefs ->
-            prefs.remove(sessionsJsonKey)
-        }
+        ensureMigratedFromLegacyDataStore()
+        workoutDao.deleteAll()
     }
 
     suspend fun replaceAllSessions(sessions: List<WorkoutSession>) {
-        val sorted = sessions
+        ensureMigratedFromLegacyDataStore()
+        workoutDao.deleteAll()
+        if (sessions.isEmpty()) return
+
+        val seenHcIds = mutableSetOf<String>()
+        val dedupedEntities = sessions
             .distinctBy { it.id }
             .sortedByDescending { DateTimeHelper.parseIsoToMillis(it.startedAtIso) ?: 0L }
-        context.workoutDataStore.edit { prefs ->
-            if (sorted.isEmpty()) {
-                prefs.remove(sessionsJsonKey)
-            } else {
-                prefs[sessionsJsonKey] = sessionListAdapter.toJson(sorted)
+            .mapNotNull { session ->
+                val entity = WorkoutEntityMapper.toEntity(session)
+                val hcId = entity.healthConnectId
+                if (hcId != null && !seenHcIds.add(hcId)) {
+                    null
+                } else {
+                    entity
+                }
             }
-        }
+        workoutDao.upsertAll(dedupedEntities)
     }
 
     suspend fun exportSessionsJson(): String {
-        val current = sessionsFlow.first()
+        val current = getAllSessionsOnce()
         return sessionListAdapter.toJson(current)
     }
 
@@ -218,48 +314,26 @@ class WorkoutRepository(private val context: Context) {
 
     /**
      * Imports a JSON array of [WorkoutSession] and merges with existing sessions,
-     * skipping duplicates by `id` or non-blank `externalId`.
+     * skipping duplicates by `id` or non-blank `externalId` (`healthConnectId`).
      */
     suspend fun importSessionsFromJson(rawJson: String): Result<Int> {
         return try {
-            val trimmed = rawJson.trim()
-            if (trimmed.isEmpty()) {
-                return Result.failure(IllegalArgumentException("JSON masih kosong."))
-            }
-            val parsed = sessionListAdapter.fromJson(trimmed)
-                ?: return Result.failure(IllegalArgumentException("Format JSON tidak valid."))
-
+            val parsed = parseSessionsJson(rawJson).getOrElse { return Result.failure(it) }
+            ensureMigratedFromLegacyDataStore()
             var addedCount = 0
-            context.workoutDataStore.edit { prefs ->
-                val current = parseSessionsSafely(prefs[sessionsJsonKey])
-                val existingIds = current.map { it.id }.toMutableSet()
-                val existingExternalIds = current.mapNotNull { it.externalId?.takeIf(String::isNotBlank) }
-                    .toMutableSet()
-
-                val newItems = mutableListOf<WorkoutSession>()
-                for (item in parsed) {
-                    val hasIdDup = item.id in existingIds
-                    val extId = item.externalId?.takeIf(String::isNotBlank)
-                    val hasExtDup = extId != null && extId in existingExternalIds
-                    if (!hasIdDup && !hasExtDup && item.durationMin > 0) {
-                        val sanitized = item.copy(
-                            rpe = item.rpe.coerceIn(1, 10),
-                            durationMin = item.durationMin.coerceAtLeast(1)
-                        )
-                        newItems.add(sanitized)
-                        existingIds.add(sanitized.id)
-                        if (extId != null) existingExternalIds.add(extId)
+            for (item in parsed) {
+                val hcId = item.externalId?.trim()?.takeIf { it.isNotEmpty() }
+                val existsByHc = hcId != null && workoutDao.findByHealthConnectId(hcId) != null
+                val existsById = workoutDao.findById(item.id) != null
+                if (!existsByHc && !existsById && item.durationMin > 0) {
+                    val inserted = workoutDao.insertIgnore(WorkoutEntityMapper.toEntity(item))
+                    if (inserted != -1L) {
+                        addedCount++
                     }
-                }
-                addedCount = newItems.size
-                if (newItems.isNotEmpty()) {
-                    val merged = (newItems + current)
-                        .sortedByDescending { DateTimeHelper.parseIsoToMillis(it.startedAtIso) ?: 0L }
-                    prefs[sessionsJsonKey] = sessionListAdapter.toJson(merged)
                 }
             }
             Result.success(addedCount)
-        } catch (e: Exception) {
+        } catch (_: Exception) {
             Result.failure(
                 IllegalArgumentException(
                     "Gagal membaca JSON. Pastikan format array WorkoutSession sudah benar."

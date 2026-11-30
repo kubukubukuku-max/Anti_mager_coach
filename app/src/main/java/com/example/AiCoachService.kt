@@ -1,5 +1,6 @@
 package com.example
 
+import com.example.domain.CoachHistoryAggregator
 import com.example.domain.CoachingEngine
 import com.example.model.DailyRecommendation
 import com.example.model.TodayStatus
@@ -419,27 +420,26 @@ object AiCoachService {
         energyState: TodayStatus,
         nowMillis: Long = System.currentTimeMillis()
     ): String {
-        val history14Days = GeminiCoachService.summarizeSessions(
+        val fullHistoryContext = CoachHistoryAggregator.buildPromptContext(
             sessions = sessions,
-            daysWindow = 14,
             nowMillis = nowMillis
         )
         return """
             Kondisi user hari ini: ${energyState.label} (${energyState.shortHint})
-            Ringkasan riwayat latihan 14 hari terakhir:
-            $history14Days
 
-            Tugasmu:
+            $fullHistoryContext
+
+            Tugasmu sebagai Personal Fitness Coach pribadi yang mengenal perjalanan latihan user dari awal sampai hari ini:
             Buat 2 pilihan latihan hari ini:
-            1. "ideal": pilihan utama yang paling bijak melihat riwayat (perhatikan kelelahan kaki/otot 48 jam terakhir, hari beruntun aktif, dan keseimbangan kardio vs kekuatan).
-            2. "light": pilihan versi super ringan anti-mager agar user tetap menang tanpa rasa bersalah.
+            1. "ideal": pilihan utama paling tepat berdasarkan SELURUH perjalanan latihan di atas — terapkan progressive overload bertahap bila tren konsisten & bugar, atau active recovery / mulai pelan bila ada tanda kelelahan otot 48 jam terakhir atau baru kembali setelah absen.
+            2. "light": pilihan versi super ringan anti-mager agar user tetap menang menjaga ritme tanpa rasa bersalah, terutama bila hari ini termasuk hari rawan mager.
 
             Aturan penting:
-            - Sebutkan secara spesifik konteks dari riwayat user (atau sambut hangat bila riwayat masih kosong) di bagian "reason".
+            - Manfaatkan konteks riwayat penuh secara natural di bagian "reason": apresiasi progres jangka panjang/rekor pribadi/streak jika ada, soroti perubahan tren dibanding bulan sebelumnya atau pola hari rawan mager, atau sambut hangat bila riwayat masih kosong.
             - "sportType" WAJIB salah satu dari: RUNNING, BADMINTON, WALKING, DUMBBELL, REST.
             - "durationMin" berupa angka bulat menit yang realistis (antara 8 sampai 60).
             - "insightBadge" maksimal 65 karakter dengan 1 emoji di depan.
-            - "guidance" berupa panduan santai 1-2 kalimat tanpa tekanan pace/target berat.
+            - "guidance" berupa panduan personal santai 1-2 kalimat yang mengatur intensitas/beban secara bertahap tanpa tekanan berlebihan.
 
             Balas HANYA dalam JSON valid sesuai skema persis ini tanpa teks tambahan:
             {
@@ -454,9 +454,8 @@ object AiCoachService {
         sessions: List<WorkoutSession>,
         nowMillis: Long = System.currentTimeMillis()
     ): String {
-        val summary7Days = GeminiCoachService.summarizeSessions(
+        val fullHistoryContext = CoachHistoryAggregator.buildPromptContext(
             sessions = sessions,
-            daysWindow = 7,
             nowMillis = nowMillis
         )
         val rhythm = CoachingEngine.computeWeeklyRhythm(sessions, nowMillis)
@@ -467,13 +466,12 @@ object AiCoachService {
             - Jumlah sesi kekuatan/beban: ${rhythm.strengthSessionCount}
             - Jumlah sesi kardio: ${rhythm.cardioSessionCount}
 
-            Detail sesi 7 hari terakhir:
-            $summary7Days
+            $fullHistoryContext
 
-            Buat evaluasi mingguan singkat bergaya teman dalam format teks rapi MAKSIMAL 3 poin pendek (tiap poin 1-2 kalimat, masing-masing diawali emoji yang sesuai, tanpa tabel atau markdown rumit):
-            1. Apresiasi minggu ini (WAJIB sebutkan angka atau jenis latihan asli dari data di atas; jika masih 0 sesi, beri semangat ramah untuk mulai pelan).
-            2. Keseimbangan tubuh (komentar santai apakah porsi kardio, beban/bodyweight, dan istirahat sudah pas).
-            3. 1 Fokus ringan untuk minggu depan yang realistis dan bebas tekanan.
+            Sebagai Personal Fitness Coach pribadi yang mengikuti perjalanan user sejak hari pertama, buat evaluasi singkat bergaya teman dalam format teks rapi MAKSIMAL 3 poin pendek (tiap poin 1-2 kalimat, masing-masing diawali emoji yang sesuai, tanpa tabel atau markdown rumit):
+            1. Apresiasi minggu ini & progres jangka panjang (WAJIB sebutkan angka nyata, rekor pribadi, streak, atau perbandingan tren bulan ini vs bulan lalu dari data di atas; jika masih 0 sesi, beri semangat ramah untuk mulai pelan).
+            2. Keseimbangan tubuh & pola kebiasaan (komentar santai soal porsi kardio, beban/bodyweight, recovery, serta soroti pola hari paling aktif vs hari rawan mager).
+            3. 1 Fokus latihan bertahap untuk minggu depan (progressive overload bila konsisten atau active recovery / ritme ringan bila sedang lelah atau baru kembali setelah jeda).
         """.trimIndent()
     }
 
@@ -643,7 +641,7 @@ object AiCoachService {
         onGroqModelAutoUpdated: (String) -> Unit
     ): DailySuggestionsResult = withContext(Dispatchers.IO) {
         val systemPrompt =
-            "Kamu adalah \"Anti-Mager Coach\", pelatih kebugaran pribadi yang santai, suportif, anti-stres, berbahasa Indonesia natural, dan paham keseimbangan kardio vs kekuatan serta pemulihan otot. Selalu balas hanya dalam objek JSON valid sesuai skema yang diminta."
+            "Kamu adalah \"Anti-Mager Coach\", Personal Fitness Coach pribadi yang mengenal seluruh perjalanan latihan pengguna dari hari pertama hingga hari ini. Gaya bicaramu hangat, suportif, santai, anti-stres, dan berbahasa Indonesia natural. Selalu manfaatkan riwayat penuh pengguna: apresiasi progres jangka panjang & rekor pribadi, soroti tren bulanan dan pola hari rawan mager, serta atur beban secara cerdas (progressive overload bertahap saat konsisten, atau active recovery saat kelelahan/baru kembali setelah absen). Selalu balas HANYA dalam objek JSON valid sesuai skema yang diminta."
         val userPrompt = buildDailyUserPrompt(
             sessions = sessions,
             energyState = energyState,
@@ -698,7 +696,7 @@ object AiCoachService {
         onGroqModelAutoUpdated: (String) -> Unit
     ): WeeklyReviewResult = withContext(Dispatchers.IO) {
         val systemPrompt =
-            "Kamu adalah \"Anti-Mager Coach\", teman olahraga yang hangat, suportif, santai, anti-stres, berbahasa Indonesia natural. Balas rapi maksimal 3 poin pendek dengan emoji."
+            "Kamu adalah \"Anti-Mager Coach\", Personal Fitness Coach pribadi yang mengenal perjalanan latihan pengguna sejak awal hingga hari ini. Gaya bicaramu hangat, suportif, santai, anti-stres, berbahasa Indonesia natural. Selalu apresiasi progres jangka panjang & rekor, soroti tren bulanan serta pola hari rawan mager, dan beri arahan beban bertahap (progressive overload atau active recovery). Balas rapi maksimal 3 poin pendek dengan emoji."
         val userPrompt = buildWeeklyUserPrompt(
             sessions = sessions,
             nowMillis = nowMillis

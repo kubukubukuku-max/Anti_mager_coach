@@ -95,11 +95,14 @@
 
     <!-- Health Connect -->
     <string name="settings_hc_title">Health Connect &amp; Smartwatch</string>
-    <string name="settings_hc_subtitle">Tarik otomatis sesi olahraga, jarak, dan rata-rata detak jantung selama 14 hari terakhir.</string>
-    <string name="action_sync_health_connect">Sync dari Health Connect</string>
+    <string name="settings_hc_subtitle">Sinkronisasi otomatis saat aplikasi dibuka &amp; tiap 6 jam di latar belakang untuk menarik seluruh riwayat olahraga, jarak, detak jantung, dan kalori tanpa duplikat.</string>
+    <string name="action_sync_health_connect">Sinkronkan Sekarang</string>
     <string name="action_install_health_connect">Instal / Perbarui Health Connect</string>
+    <string name="health_last_auto_sync_format">Terakhir sinkron otomatis: %1$s</string>
+    <string name="health_last_auto_sync_never">Terakhir sinkron otomatis: Belum pernah</string>
+    <string name="health_auto_sync_in_progress">Menyinkronkan Health Connect otomatis...</string>
     <string name="hc_rationale_title">Izin Data Health Connect</string>
-    <string name="hc_rationale_body">Anti-Mager Coach membaca data sesi olahraga, jarak, dan rata-rata detak jantung (14 hari terakhir) dari Health Connect untuk menyusun ritme mingguan dan rekomendasi harian yang ramah di tubuhmu, lalu menyimpannya secara pribadi di akun cloud milikmu.</string>
+    <string name="hc_rationale_body">Anti-Mager Coach membaca data sesi olahraga, jarak, detak jantung, dan kalori dari Health Connect (termasuk riwayat latihan dan sinkronisasi latar belakang opsional) agar Personal Coach AI dapat mengenali perjalanan kebugaranmu secara utuh dan menyusun rekomendasi ramah tubuh secara pribadi.</string>
 
     <!-- Cloud Sync & Auth -->
     <string name="auth_kicker">Sinkronisasi Cloud Pribadi</string>

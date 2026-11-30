@@ -1,5 +1,6 @@
 package com.example
 
+import com.example.domain.CoachHistoryAggregator
 import com.example.domain.CoachingEngine
 import com.example.domain.DateTimeHelper
 import com.example.model.DailyRecommendation
@@ -167,27 +168,27 @@ object GeminiCoachService {
             )
         }
 
-        val history14Days = summarizeSessions(sessions, daysWindow = 14, nowMillis = nowMillis)
+        val fullHistoryContext = CoachHistoryAggregator.buildPromptContext(sessions, nowMillis = nowMillis)
         val insights = CoachingEngine.analyzeInsights(sessions, nowMillis)
 
         val prompt = """
-            Kamu adalah "Anti-Mager Coach", pelatih kebugaran pribadi yang santai, suportif, anti-stres, berbahasa Indonesia natural (tidak kaku), dan sangat paham keseimbangan kardio vs kekuatan (beban/bodyweight) serta pemulihan otot.
+            Kamu adalah "Anti-Mager Coach", Personal Fitness Coach pribadi yang mengenal seluruh perjalanan latihan pengguna dari hari pertama hingga hari ini. Gaya bicaramu santai, suportif, anti-stres, berbahasa Indonesia natural, dan paham keseimbangan kardio vs kekuatan, pola kebiasaan, progressive overload bertahap, serta active recovery.
 
             Kondisi user hari ini: ${energyState.label} (${energyState.shortHint})
-            Ringkasan riwayat latihan 14 hari terakhir:
-            $history14Days
+
+            $fullHistoryContext
 
             Tugasmu:
             Buat 2 pilihan latihan hari ini:
-            1. "ideal": pilihan utama yang paling bijak melihat riwayat (perhatikan kelelahan kaki/otot 48 jam terakhir, hari beruntun aktif, dan keseimbangan kardio vs kekuatan).
-            2. "light": pilihan versi super ringan anti-mager agar user tetap menang tanpa rasa bersalah.
+            1. "ideal": pilihan utama paling tepat melihat SELURUH riwayat di atas — terapkan progressive overload bertahap jika konsisten & bugar, atau active recovery jika kelelahan 48 jam terakhir / baru kembali setelah absen.
+            2. "light": pilihan versi super ringan anti-mager agar user tetap menang tanpa rasa bersalah, khususnya di hari rawan mager.
 
             Aturan penting:
-            - Sebutkan secara spesifik konteks dari riwayat user (atau sambut hangat bila riwayat masih kosong) di bagian "reason".
+            - Manfaatkan riwayat penuh secara spesifik di bagian "reason": apresiasi progres jangka panjang/rekor/streak, soroti tren bulanan atau hari rawan mager, atau sambut hangat bila riwayat masih kosong.
             - "sportType" WAJIB salah satu dari: RUNNING, BADMINTON, WALKING, DUMBBELL, REST.
             - "durationMin" berupa angka bulat menit yang realistis (antara 8 sampai 60).
             - "insightBadge" maksimal 65 karakter dengan 1 emoji di depan.
-            - "guidance" berupa panduan santai 1-2 kalimat tanpa tekanan pace/target berat.
+            - "guidance" berupa panduan personal santai 1-2 kalimat tanpa tekanan berat.
 
             Balas HANYA dalam JSON valid sesuai skema persis ini tanpa markdown:
             {
@@ -246,11 +247,11 @@ object GeminiCoachService {
             )
         }
 
-        val summary7Days = summarizeSessions(sessions, daysWindow = 7, nowMillis = nowMillis)
+        val fullHistoryContext = CoachHistoryAggregator.buildPromptContext(sessions, nowMillis = nowMillis)
         val rhythm = CoachingEngine.computeWeeklyRhythm(sessions, nowMillis)
 
         val prompt = """
-            Kamu adalah "Anti-Mager Coach", teman olahraga yang hangat, suportif, santai, anti-stres, berbahasa Indonesia natural.
+            Kamu adalah "Anti-Mager Coach", Personal Fitness Coach pribadi yang mengenal perjalanan latihan pengguna sejak awal hingga hari ini. Gaya bicaramu hangat, suportif, santai, anti-stres, dan berbahasa Indonesia natural.
 
             Statistik 7 hari terakhir user:
             - Hari aktif: ${rhythm.activeDaysCount}/7 hari (${rhythm.consistencyPercent}%)
@@ -258,13 +259,12 @@ object GeminiCoachService {
             - Jumlah sesi kekuatan/beban: ${rhythm.strengthSessionCount}
             - Jumlah sesi kardio: ${rhythm.cardioSessionCount}
 
-            Detail sesi 7 hari terakhir:
-            $summary7Days
+            $fullHistoryContext
 
-            Buat evaluasi mingguan singkat bergaya teman (MAKSIMAL 3 poin pendek, tiap poin 1-2 kalimat, masing-masing diawali emoji yang sesuai, tanpa tabel atau markdown rumit):
-            1. Apresiasi minggu ini (WAJIB sebutkan angka atau jenis latihan asli dari data di atas; jika masih 0 sesi, beri semangat ramah untuk mulai pelan).
-            2. Keseimbangan tubuh (komentar santai apakah porsi kardio, beban/bodyweight, dan istirahat sudah pas).
-            3. 1 Fokus ringan untuk minggu depan yang realistis dan bebas tekanan.
+            Buat evaluasi singkat bergaya teman (MAKSIMAL 3 poin pendek, tiap poin 1-2 kalimat, masing-masing diawali emoji yang sesuai, tanpa tabel atau markdown rumit):
+            1. Apresiasi minggu ini & progres jangka panjang (WAJIB sebutkan angka nyata, rekor pribadi, streak, atau perubahan tren bulan ini vs bulan lalu dari data di atas; jika masih 0 sesi, beri semangat ramah untuk mulai pelan).
+            2. Keseimbangan tubuh & pola kebiasaan (komentar santai soal kardio, beban/bodyweight, recovery, serta hari paling aktif vs hari rawan mager).
+            3. 1 Fokus latihan bertahap untuk minggu depan (progressive overload saat konsisten, atau active recovery saat lelah/baru kembali setelah absen).
         """.trimIndent()
 
         when (val apiCall = callGeminiApiDetailed(apiKey = cleanKey, prompt = prompt, jsonMode = false)) {
@@ -308,9 +308,9 @@ object GeminiCoachService {
         val lightDur = light.durationMin.coerceIn(5, 45)
 
         val contextSummary = when (energyState) {
-            TodayStatus.FRESH -> "Dipersonalisasi $providerLabel dari riwayat 14 harimu saat kondisi senggang & fit."
-            TodayStatus.TIRED -> "Dipersonalisasi $providerLabel agar tetap lembut dan mendukung pemulihan tubuhmu."
-            TodayStatus.BUSY -> "Dipersonalisasi $providerLabel jadi micro-workout ringkas di tengah jadwal padat."
+            TodayStatus.FRESH -> "Dipersonalisasi Personal Coach $providerLabel dari seluruh riwayat latihanmu saat kondisi senggang & fit."
+            TodayStatus.TIRED -> "Dipersonalisasi Personal Coach $providerLabel dari seluruh riwayatmu agar tetap lembut & mendukung pemulihan."
+            TodayStatus.BUSY -> "Dipersonalisasi Personal Coach $providerLabel jadi micro-workout ringkas sesuai pola konsistensimu."
         }
 
         val idealOption = SuggestionOption(

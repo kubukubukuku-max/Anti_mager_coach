@@ -183,6 +183,39 @@ object DateTimeHelper {
             }
         }
     }
+
+    fun formatLastSyncTimestamp(syncMillis: Long, nowMillis: Long = System.currentTimeMillis()): String {
+        val cal = Calendar.getInstance()
+        cal.timeInMillis = syncMillis
+        val hour = cal.get(Calendar.HOUR_OF_DAY)
+        val minute = cal.get(Calendar.MINUTE)
+        val timeText = String.format(Locale.US, "%02d:%02d", hour, minute)
+
+        val dayDiff = calendarDaysBetween(syncMillis, nowMillis)
+        return when (dayDiff) {
+            0 -> "Hari ini, $timeText"
+            1 -> "Kemarin, $timeText"
+            else -> {
+                val dayNum = cal.get(Calendar.DAY_OF_MONTH)
+                val monthName = indonesianMonths[cal.get(Calendar.MONTH)]
+                "$dayNum $monthName, $timeText"
+            }
+        }
+    }
+
+    fun formatDateWithYear(millis: Long): String {
+        val cal = Calendar.getInstance()
+        cal.timeInMillis = millis
+        val dayNum = cal.get(Calendar.DAY_OF_MONTH)
+        val monthName = indonesianMonths[cal.get(Calendar.MONTH)]
+        val year = cal.get(Calendar.YEAR)
+        return "$dayNum $monthName $year"
+    }
+
+    fun formatMonthYear(year: Int, monthZeroBased: Int): String {
+        val monthName = indonesianMonths[monthZeroBased.coerceIn(0, 11)]
+        return "$monthName $year"
+    }
 }
 
 data class WeekDaySlot(

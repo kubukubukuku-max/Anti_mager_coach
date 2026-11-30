@@ -83,6 +83,7 @@ data class CoachUiState(
     val cloudErrorMessage: String? = null,
     val isSyncingHealthConnect: Boolean = false,
     val healthConnectStatusMessage: String? = null,
+    val lastHealthAutoSyncMillis: Long? = null,
     val snackbarMessage: String? = null,
     val activeWorkout: ActiveWorkoutState? = null,
     val aiProvider: AiProvider = AiProvider.GROQ,
@@ -173,12 +174,20 @@ class CoachViewModel(
         Triple(streamState, status, themeMode)
     }
 
+    private data class SyncUiFlags(
+        val isCloudSyncing: Boolean,
+        val isHealthSyncing: Boolean,
+        val healthStatusMessage: String?,
+        val lastHealthAutoSyncMillis: Long?
+    )
+
     private val syncFlagsFlow = combine(
         isSyncingCloud,
         isSyncingHealthConnect,
-        healthConnectStatusMessage
-    ) { cloudSyncing, hcSyncing, hcMessage ->
-        Triple(cloudSyncing, hcSyncing, hcMessage)
+        healthConnectStatusMessage,
+        localRepository.lastHealthSyncMillisFlow
+    ) { cloudSyncing, hcSyncing, hcMessage, lastHcSyncMillis ->
+        SyncUiFlags(cloudSyncing, hcSyncing, hcMessage, lastHcSyncMillis)
     }
 
     private data class AiUiSnapshot(
@@ -220,14 +229,14 @@ class CoachViewModel(
         localRepository.reminderSettingsFlow,
         syncFlagsFlow,
         overlayFlow
-    ) { (streamState, status, themeMode), reminderSettings, (cloudSyncing, hcSyncing, hcStatus), (message, liveWorkout, aiSnapshot) ->
+    ) { (streamState, status, themeMode), reminderSettings, syncFlags, (message, liveWorkout, aiSnapshot) ->
         val nowMillis = System.currentTimeMillis()
         val sessions = when (streamState) {
             is CloudSessionsStreamState.Success -> streamState.sessions
             else -> emptyList()
         }
         val cloudStatus = when {
-            cloudSyncing -> CloudSyncStatus.SYNCING
+            syncFlags.isCloudSyncing -> CloudSyncStatus.SYNCING
             streamState is CloudSessionsStreamState.Loading -> CloudSyncStatus.LOADING
             streamState is CloudSessionsStreamState.Error -> CloudSyncStatus.ERROR
             else -> CloudSyncStatus.SYNCED
@@ -255,8 +264,9 @@ class CoachViewModel(
             isCloudSyncEnabled = isCloudMode,
             cloudSyncStatus = cloudStatus,
             cloudErrorMessage = cloudError,
-            isSyncingHealthConnect = hcSyncing,
-            healthConnectStatusMessage = hcStatus,
+            isSyncingHealthConnect = syncFlags.isHealthSyncing,
+            healthConnectStatusMessage = syncFlags.healthStatusMessage,
+            lastHealthAutoSyncMillis = syncFlags.lastHealthAutoSyncMillis,
             snackbarMessage = message,
             activeWorkout = liveWorkout,
             aiProvider = aiSnapshot.provider,
@@ -577,11 +587,38 @@ class CoachViewModel(
         }
     }
 
+    private var offeredOptionalHealthPermissionsInSession = false
+
     fun checkHealthConnectAvailability(): HealthConnectAvailability {
         return healthConnectManager.checkAvailability()
     }
 
-    fun triggerHealthConnectSync(onPermissionsNeeded: (Set<String>) -> Unit) {
+    /**
+     * Dipanggil otomatis pada Lifecycle.Event.ON_RESUME.
+     * Menerapkan jeda pintar (throttle 5 menit) agar hemat baterai dan hanya berjalan
+     * diam-diam bila izin dasar Health Connect sudah diberikan.
+     */
+    fun triggerAutoHealthConnectSyncOnResume(nowMillis: Long = System.currentTimeMillis()) {
+        if (isSyncingHealthConnect.value) return
+        viewModelScope.launch {
+            if (healthConnectManager.checkAvailability() != HealthConnectAvailability.AVAILABLE) {
+                return@launch
+            }
+            if (!healthConnectManager.hasAllPermissions()) {
+                return@launch
+            }
+            val metadata = localRepository.getHealthSyncMetadata()
+            if (!HealthConnectManager.shouldRunForegroundAutoSync(metadata.lastSyncMillis, nowMillis)) {
+                return@launch
+            }
+            performHealthConnectSync(isAutomatic = true, forceFullHistory = false)
+        }
+    }
+
+    fun triggerHealthConnectSync(
+        onPermissionsNeeded: (Set<String>) -> Unit,
+        onOptionalPermissionsOffer: (Set<String>) -> Unit = {}
+    ) {
         viewModelScope.launch {
             when (healthConnectManager.checkAvailability()) {
                 HealthConnectAvailability.UNAVAILABLE -> {
@@ -600,30 +637,95 @@ class CoachViewModel(
             }
 
             if (healthConnectManager.hasAllPermissions()) {
-                performHealthConnectSync()
+                performHealthConnectSync(isAutomatic = false, forceFullHistory = false)
+                offerOptionalHealthPermissionsOnceSafely(onOptionalPermissionsOffer)
             } else {
+                // Minta izin dasar Health Connect terlebih dahulu
                 onPermissionsNeeded(healthConnectManager.requiredPermissions)
             }
         }
     }
 
-    fun onHealthConnectPermissionsResult(grantedPermissions: Set<String>) {
-        if (grantedPermissions.containsAll(healthConnectManager.requiredPermissions)) {
-            performHealthConnectSync()
-        } else {
-            val msg = "Izin Health Connect belum lengkap. Izinkan baca Olahraga, Jarak, dan Detak Jantung untuk sync."
-            healthConnectStatusMessage.value = msg
-            snackbarMessage.value = msg
+    fun onHealthConnectPermissionsResult(
+        grantedPermissions: Set<String>,
+        onOptionalPermissionsOffer: (Set<String>) -> Unit = {}
+    ) {
+        viewModelScope.launch {
+            val coreGranted = grantedPermissions.containsAll(healthConnectManager.requiredPermissions) ||
+                healthConnectManager.hasAllPermissions()
+            if (coreGranted) {
+                val historyNewlyGranted =
+                    HealthConnectManager.PERMISSION_READ_HEALTH_DATA_HISTORY in grantedPermissions
+                performHealthConnectSync(
+                    isAutomatic = false,
+                    forceFullHistory = historyNewlyGranted
+                )
+                offerOptionalHealthPermissionsOnceSafely(onOptionalPermissionsOffer)
+            } else {
+                val msg = "Izin Health Connect belum lengkap. Izinkan baca Olahraga, Jarak, dan Detak Jantung untuk sync."
+                healthConnectStatusMessage.value = msg
+                snackbarMessage.value = msg
+            }
         }
     }
 
-    private fun performHealthConnectSync() {
+    fun onOptionalHealthConnectPermissionsResult(grantedPermissions: Set<String>) {
+        viewModelScope.launch {
+            if (!healthConnectManager.hasAllPermissions()) return@launch
+            val historyGranted =
+                HealthConnectManager.PERMISSION_READ_HEALTH_DATA_HISTORY in grantedPermissions
+            val backgroundGranted =
+                HealthConnectManager.PERMISSION_READ_HEALTH_DATA_IN_BACKGROUND in grantedPermissions
+            if (historyGranted) {
+                performHealthConnectSync(isAutomatic = false, forceFullHistory = true)
+            } else if (backgroundGranted) {
+                snackbarMessage.value = "Sinkronisasi latar belakang Health Connect (tiap 6 jam) aktif!"
+            }
+        }
+    }
+
+    private suspend fun offerOptionalHealthPermissionsOnceSafely(
+        onOptionalPermissionsOffer: (Set<String>) -> Unit
+    ) {
+        if (offeredOptionalHealthPermissionsInSession) return
+        val missingOptional = try {
+            healthConnectManager.getMissingOptionalPermissions()
+        } catch (_: Throwable) {
+            emptySet()
+        }
+        if (missingOptional.isNotEmpty()) {
+            offeredOptionalHealthPermissionsInSession = true
+            onOptionalPermissionsOffer(missingOptional)
+        }
+    }
+
+    private fun performHealthConnectSync(
+        isAutomatic: Boolean,
+        forceFullHistory: Boolean
+    ) {
+        if (isSyncingHealthConnect.value) return
         viewModelScope.launch {
             isSyncingHealthConnect.value = true
-            healthConnectStatusMessage.value = "Menarik sesi latihan 14 hari terakhir..."
-            val syncResult = healthConnectManager.syncLast14DaysWorkouts()
+            if (!isAutomatic) {
+                healthConnectStatusMessage.value = "Menarik riwayat latihan dari Health Connect..."
+            }
+            val metadata = localRepository.getHealthSyncMetadata()
+            val syncResult = healthConnectManager.syncWorkoutsIncrementalOrFull(
+                lastSyncMillis = metadata.lastSyncMillis,
+                fullHistoryCompleted = metadata.fullHistoryCompleted,
+                changesToken = metadata.changesToken,
+                forceFullHistory = forceFullHistory
+            )
             syncResult.fold(
-                onSuccess = { syncedSessions ->
+                onSuccess = { outcome ->
+                    val syncedSessions = outcome.sessions
+                    val localNewCount = localRepository.upsertSyncedSessions(syncedSessions)
+                    localRepository.updateHealthSyncMetadata(
+                        lastSyncMillis = outcome.syncedAtMillis,
+                        fullHistoryCompleted = outcome.didFullHistorySync,
+                        changesToken = outcome.newChangesToken
+                    )
+
                     val repo = firebaseRepository
                     val uid = currentUserId
                     if (repo != null && !uid.isNullOrBlank()) {
@@ -633,43 +735,59 @@ class CoachViewModel(
                             existingSessions = uiState.value.allSessions
                         )
                         upsertResult.fold(
-                            onSuccess = { newCount ->
+                            onSuccess = { cloudNewCount ->
+                                val effectiveNew = maxOf(localNewCount, cloudNewCount)
+                                if (effectiveNew > 0) {
+                                    aiRecommendationsCache.value = emptyMap()
+                                }
                                 val msg = when {
+                                    effectiveNew > 0 ->
+                                        "Berhasil sync $effectiveNew sesi baru dari Health Connect!"
                                     syncedSessions.isEmpty() ->
-                                        "Terhubung! Tidak ditemukan sesi olahraga di Health Connect dalam 14 hari terakhir."
-                                    newCount > 0 ->
-                                        "Berhasil sync $newCount sesi baru dari Health Connect ke Cloud!"
+                                        "Terhubung! Tidak ada sesi olahraga baru di Health Connect."
                                     else ->
-                                        "Data sudah terbaru (${syncedSessions.size} sesi 14 hari terakhir sudah tersimpan di Cloud)."
+                                        "Riwayat sudah terbaru (${syncedSessions.size} sesi diperiksa, tanpa duplikat)."
                                 }
                                 healthConnectStatusMessage.value = msg
-                                snackbarMessage.value = msg
+                                if (!isAutomatic || effectiveNew > 0) {
+                                    snackbarMessage.value = msg
+                                }
                             },
                             onFailure = { err ->
                                 val msg = err.localizedMessage
-                                    ?: "Gagal menyimpan hasil Health Connect ke cloud."
+                                    ?: "Tersimpan di perangkat, tetapi gagal mengunggah ke cloud."
                                 healthConnectStatusMessage.value = msg
-                                snackbarMessage.value = msg
+                                if (!isAutomatic) snackbarMessage.value = msg
                             }
                         )
                     } else {
-                        val newCount = localRepository.upsertSyncedSessions(syncedSessions)
+                        if (localNewCount > 0) {
+                            aiRecommendationsCache.value = emptyMap()
+                        }
                         val msg = when {
+                            localNewCount > 0 ->
+                                if (isAutomatic) {
+                                    "Sinkron otomatis Health Connect: +$localNewCount sesi baru tersimpan!"
+                                } else {
+                                    "Berhasil sync $localNewCount sesi baru dari Health Connect ke perangkat!"
+                                }
                             syncedSessions.isEmpty() ->
-                                "Terhubung! Tidak ditemukan sesi olahraga di Health Connect dalam 14 hari terakhir."
-                            newCount > 0 ->
-                                "Berhasil sync $newCount sesi baru dari Health Connect ke perangkat!"
+                                "Terhubung! Tidak ada sesi olahraga baru di Health Connect."
                             else ->
-                                "Data sudah terbaru (${syncedSessions.size} sesi 14 hari terakhir sudah tersimpan)."
+                                "Data sudah terbaru (${syncedSessions.size} sesi diperiksa, tanpa duplikat)."
                         }
                         healthConnectStatusMessage.value = msg
-                        snackbarMessage.value = msg
+                        if (!isAutomatic || localNewCount > 0) {
+                            snackbarMessage.value = msg
+                        }
                     }
                 },
                 onFailure = { err ->
                     val msg = err.message ?: "Gagal menyinkronkan data Health Connect."
                     healthConnectStatusMessage.value = msg
-                    snackbarMessage.value = msg
+                    if (!isAutomatic) {
+                        snackbarMessage.value = msg
+                    }
                 }
             )
             isSyncingHealthConnect.value = false

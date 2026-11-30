@@ -81,6 +81,7 @@ import com.example.AiProvider
 import com.example.R
 import com.example.data.AppBackupSnapshot
 import com.example.data.ReminderSettings
+import com.example.domain.DateTimeHelper
 import com.example.health.HealthConnectAvailability
 import com.example.ui.CloudSyncStatus
 import com.example.ui.theme.AntiMagerTheme
@@ -117,6 +118,7 @@ fun SettingsSyncBottomSheet(
     healthConnectAvailability: HealthConnectAvailability,
     isSyncingHealthConnect: Boolean,
     healthConnectStatusMessage: String?,
+    lastHealthAutoSyncMillis: Long? = null,
     onSyncHealthConnect: () -> Unit,
     onInstallHealthConnect: () -> Unit,
     onDismiss: () -> Unit,
@@ -218,6 +220,7 @@ fun SettingsSyncBottomSheet(
                 availability = healthConnectAvailability,
                 isSyncing = isSyncingHealthConnect,
                 statusMessage = healthConnectStatusMessage,
+                lastAutoSyncMillis = lastHealthAutoSyncMillis,
                 onSyncClick = onSyncHealthConnect,
                 onInstallClick = onInstallHealthConnect
             )
@@ -1119,6 +1122,7 @@ private fun HealthConnectSyncCard(
     availability: HealthConnectAvailability,
     isSyncing: Boolean,
     statusMessage: String?,
+    lastAutoSyncMillis: Long?,
     onSyncClick: () -> Unit,
     onInstallClick: () -> Unit
 ) {
@@ -1200,6 +1204,32 @@ private fun HealthConnectSyncCard(
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
+
+            val lastSyncDisplayText = if (lastAutoSyncMillis != null) {
+                stringResource(
+                    R.string.health_last_auto_sync_format,
+                    DateTimeHelper.formatLastSyncTimestamp(lastAutoSyncMillis)
+                )
+            } else {
+                stringResource(R.string.health_last_auto_sync_never)
+            }
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                modifier = Modifier.testTag("settings_health_last_auto_sync")
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Schedule,
+                    contentDescription = null,
+                    tint = extendedColors.healthTint,
+                    modifier = Modifier.size(15.dp)
+                )
+                Text(
+                    text = lastSyncDisplayText,
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
 
             statusMessage?.takeIf { it.isNotBlank() }?.let { msg ->
                 Surface(

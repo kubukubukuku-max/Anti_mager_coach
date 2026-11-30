@@ -32,6 +32,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.material.icons.rounded.AddCircleOutline
 import androidx.compose.material.icons.rounded.ChevronRight
+import androidx.compose.material.icons.rounded.Sync
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -47,6 +48,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -61,12 +63,17 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.NotificationHelper
 import com.example.R
 import com.example.data.ExerciseGuide
 import com.example.data.ExerciseGuides
+import com.example.domain.DateTimeHelper
 import com.example.domain.GreetingPeriod
+import com.example.health.HealthSyncScheduler
 import com.example.model.TodayStatus
 import com.example.model.WorkoutSession
 import com.example.ui.components.ActiveWorkoutScreen
@@ -94,10 +101,47 @@ fun CoachScreen(
     val snackbarHostState = remember { SnackbarHostState() }
     val coroutineScope = rememberCoroutineScope()
 
+    val lifecycleOwner = LocalLifecycleOwner.current
+
+    val optionalHealthConnectPermissionLauncher = rememberLauncherForActivityResult(
+        contract = viewModel.healthConnectManager.createPermissionRequestContract()
+    ) { grantedOptional ->
+        viewModel.onOptionalHealthConnectPermissionsResult(grantedOptional)
+    }
+
+    val safeLaunchOptionalPermissions: (Set<String>) -> Unit = remember(optionalHealthConnectPermissionLauncher) {
+        { optionalPerms ->
+            if (optionalPerms.isNotEmpty()) {
+                try {
+                    optionalHealthConnectPermissionLauncher.launch(optionalPerms)
+                } catch (_: Throwable) {
+                    // Safely ignore on devices/SDK versions where optional permissions are unsupported
+                }
+            }
+        }
+    }
+
     val healthConnectPermissionLauncher = rememberLauncherForActivityResult(
         contract = viewModel.healthConnectManager.createPermissionRequestContract()
     ) { grantedPermissions ->
-        viewModel.onHealthConnectPermissionsResult(grantedPermissions)
+        HealthSyncScheduler.schedulePeriodicSync(context)
+        viewModel.onHealthConnectPermissionsResult(
+            grantedPermissions = grantedPermissions,
+            onOptionalPermissionsOffer = safeLaunchOptionalPermissions
+        )
+    }
+
+    // Auto-sync Google Health Connect on ON_RESUME (throttled 5 minutes inside ViewModel)
+    DisposableEffect(lifecycleOwner, viewModel) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                viewModel.triggerAutoHealthConnectSyncOnResume()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+        }
     }
 
     var pendingNotificationAction by remember { mutableStateOf<String?>(null) }
@@ -184,10 +228,59 @@ fun CoachScreen(
             ) {
                 // 1. Header: Auto greeting, "Anti-Mager Coach", brief subtitle, and 1 Settings/Sync icon button at top-right
                 item(key = "header") {
-                    CoachHeader(
-                        greetingPeriod = uiState.greetingPeriod,
-                        onSettingsClick = { showSettingsSheet = true }
-                    )
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        CoachHeader(
+                            greetingPeriod = uiState.greetingPeriod,
+                            onSettingsClick = { showSettingsSheet = true }
+                        )
+                        if (uiState.lastHealthAutoSyncMillis != null || uiState.isSyncingHealthConnect) {
+                            val syncStatusText = if (uiState.isSyncingHealthConnect) {
+                                stringResource(R.string.health_auto_sync_in_progress)
+                            } else {
+                                val formatted = DateTimeHelper.formatLastSyncTimestamp(
+                                    uiState.lastHealthAutoSyncMillis!!
+                                )
+                                stringResource(R.string.health_last_auto_sync_format, formatted)
+                            }
+                            Surface(
+                                shape = RoundedCornerShape(999.dp),
+                                color = extendedColors.healthContainer,
+                                border = BorderStroke(1.dp, extendedColors.cardBorder),
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(999.dp))
+                                    .clickable { showSettingsSheet = true }
+                                    .testTag("home_health_auto_sync_status")
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    if (uiState.isSyncingHealthConnect) {
+                                        CircularProgressIndicator(
+                                            modifier = Modifier.size(12.dp),
+                                            strokeWidth = 1.8.dp,
+                                            color = extendedColors.healthTint
+                                        )
+                                    } else {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Sync,
+                                            contentDescription = null,
+                                            tint = extendedColors.healthTint,
+                                            modifier = Modifier.size(14.dp)
+                                        )
+                                    }
+                                    Text(
+                                        text = syncStatusText,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
+                        }
+                    }
                 }
 
                 // Subtle Cloud Sync error banner only when Firestore reports an error
@@ -623,10 +716,14 @@ fun CoachScreen(
             healthConnectAvailability = hcAvailability,
             isSyncingHealthConnect = uiState.isSyncingHealthConnect,
             healthConnectStatusMessage = uiState.healthConnectStatusMessage,
+            lastHealthAutoSyncMillis = uiState.lastHealthAutoSyncMillis,
             onSyncHealthConnect = {
-                viewModel.triggerHealthConnectSync { requiredPermissions ->
-                    healthConnectPermissionLauncher.launch(requiredPermissions)
-                }
+                viewModel.triggerHealthConnectSync(
+                    onPermissionsNeeded = { requiredPermissions ->
+                        healthConnectPermissionLauncher.launch(requiredPermissions)
+                    },
+                    onOptionalPermissionsOffer = safeLaunchOptionalPermissions
+                )
             },
             onInstallHealthConnect = {
                 try {

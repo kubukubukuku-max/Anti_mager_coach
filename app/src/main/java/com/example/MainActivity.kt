@@ -32,6 +32,7 @@ import com.example.data.FirebaseRepository
 import com.example.data.GeminiApiKeyStore
 import com.example.data.WorkoutRepository
 import com.example.health.HealthConnectManager
+import com.example.health.HealthSyncScheduler
 import com.example.ui.AuthScreen
 import com.example.ui.CoachScreen
 import com.example.ui.CoachViewModel
@@ -54,6 +55,9 @@ class MainActivity : ComponentActivity() {
 
         // Ensure IMPORTANCE_HIGH reminder notification channel exists on app launch
         NotificationHelper.createNotificationChannel(applicationContext)
+
+        // Schedule 6-hour automatic background Health Connect sync (no-op if permissions not yet granted)
+        HealthSyncScheduler.schedulePeriodicSync(applicationContext)
 
         val openedForHealthRationale = intent?.action == ACTION_SHOW_PERMISSIONS_RATIONALE ||
             intent?.action == ACTION_VIEW_PERMISSION_USAGE
