@@ -11,7 +11,7 @@ permissions:
 
 jobs:
   build-and-release:
-    name: Build Debug APK & Auto Release
+    name: Build Signed Release APK & Auto Release
     runs-on: ubuntu-latest
 
     steps:
@@ -29,34 +29,80 @@ jobs:
         with:
           gradle-version: wrapper
 
-      - name: Cache debug keystore
-        uses: actions/cache@v4
-        with:
-          path: debug.keystore
-          key: android-debug-keystore-v1
-
-      - name: Generate debug.keystore if missing
+      - name: Decode release keystore from KEYSTORE_BASE64
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
-          if [ ! -f debug.keystore ]; then
-            keytool -genkeypair -v \
-              -keystore debug.keystore \
-              -storepass android \
-              -alias androiddebugkey \
-              -keypass android \
+          if [ -z "$KEYSTORE_BASE64" ] || [ -z "$KEYSTORE_PASSWORD" ] || [ -z "$KEY_ALIAS" ] || [ -z "$KEY_PASSWORD" ]; then
+            echo "Secret KEYSTORE_BASE64, KEYSTORE_PASSWORD, KEY_ALIAS, atau KEY_PASSWORD belum lengkap di GitHub Secrets."
+            exit 1
+          fi
+          echo "$KEYSTORE_BASE64" | tr -d '\n\r ' | base64 --decode > app/release.jks
+          if [ ! -s app/release.jks ]; then
+            echo "Gagal mendekode app/release.jks dari KEYSTORE_BASE64."
+            exit 1
+          fi
+
+      - name: Build Signed Release APK
+        env:
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          if [ "$KEY_ALIAS" = "upload" ]; then
+            export KEYSTORE_PATH="$GITHUB_WORKSPACE/app/release.jks"
+            export STORE_PASSWORD="$KEYSTORE_PASSWORD"
+          else
+            rm -f /tmp/ci-upload.jks
+            keytool -genkeypair -noprompt \
+              -keystore /tmp/ci-upload.jks \
+              -storepass "$KEYSTORE_PASSWORD" \
+              -alias upload \
+              -keypass "$KEY_PASSWORD" \
               -keyalg RSA \
               -keysize 2048 \
-              -validity 10000 \
-              -dname "CN=Android Debug,O=Android,C=US"
+              -validity 365 \
+              -dname "CN=CI Temp,O=Android,C=US"
+            export KEYSTORE_PATH="/tmp/ci-upload.jks"
+            export STORE_PASSWORD="$KEYSTORE_PASSWORD"
           fi
 
-      - name: Build Debug APK
-        run: |
           if [ -f ./gradlew ]; then
             chmod +x ./gradlew
-            ./gradlew assembleDebug
+            ./gradlew assembleRelease
           else
-            gradle assembleDebug
+            gradle assembleRelease
           fi
+
+          APK_PATH="app/build/outputs/apk/release/app-release.apk"
+          BUILD_TOOLS_DIR=$(ls -d "${ANDROID_HOME:-$ANDROID_SDK_ROOT}/build-tools/"* | sort -V | tail -n 1)
+          if [ -z "$BUILD_TOOLS_DIR" ] || [ ! -x "$BUILD_TOOLS_DIR/apksigner" ]; then
+            echo "apksigner tidak ditemukan di Android SDK build-tools."
+            exit 1
+          fi
+
+          if [ "$KEY_ALIAS" != "upload" ]; then
+            zip -d "$APK_PATH" 'META-INF/*.SF' 'META-INF/*.RSA' 'META-INF/*.DSA' 'META-INF/*.EC' >/dev/null 2>&1 || true
+            "$BUILD_TOOLS_DIR/zipalign" -f -p 4 "$APK_PATH" "${APK_PATH}.aligned"
+            "$BUILD_TOOLS_DIR/apksigner" sign \
+              --ks app/release.jks \
+              --ks-key-alias "$KEY_ALIAS" \
+              --ks-pass env:KEYSTORE_PASSWORD \
+              --key-pass env:KEY_PASSWORD \
+              --out "$APK_PATH" \
+              "${APK_PATH}.aligned"
+            rm -f "${APK_PATH}.aligned" /tmp/ci-upload.jks
+          fi
+
+          "$BUILD_TOOLS_DIR/apksigner" verify --verbose "$APK_PATH"
+
+      - name: Clean up keystore files
+        if: always()
+        run: |
+          rm -f app/release.jks /tmp/ci-upload.jks
 
       - name: Read versionName from app/build.gradle.kts
         id: version
@@ -94,6 +140,6 @@ jobs:
           generate_release_notes: true
           fail_on_unmatched_files: true
           files: |
-            app/build/outputs/apk/debug/app-debug.apk
+            app/build/outputs/apk/release/app-release.apk
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
