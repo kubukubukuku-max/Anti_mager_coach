@@ -1,6 +1,10 @@
 package com.example.model
 
+import com.example.domain.DateTimeHelper
 import com.squareup.moshi.JsonClass
+import java.time.DayOfWeek
+import java.time.LocalDate
+import java.time.temporal.ChronoUnit
 
 enum class AthleteGoal(val label: String, val shortDesc: String) {
     WEIGHT_LOSS("Turun Berat Badan", "Defisit aktif & pembakaran kalori terukur"),
@@ -54,42 +58,195 @@ enum class EquipmentOption(val label: String) {
     }
 }
 
+enum class IndonesianDayOfWeek(
+    val fullName: String,
+    val shortLabel: String,
+    val javaDayOfWeek: DayOfWeek
+) {
+    MONDAY("Senin", "Sen", DayOfWeek.MONDAY),
+    TUESDAY("Selasa", "Sel", DayOfWeek.TUESDAY),
+    WEDNESDAY("Rabu", "Rab", DayOfWeek.WEDNESDAY),
+    THURSDAY("Kamis", "Kam", DayOfWeek.THURSDAY),
+    FRIDAY("Jumat", "Jum", DayOfWeek.FRIDAY),
+    SATURDAY("Sabtu", "Sab", DayOfWeek.SATURDAY),
+    SUNDAY("Minggu", "Min", DayOfWeek.SUNDAY);
+
+    companion object {
+        fun fromLocalDate(date: LocalDate): IndonesianDayOfWeek {
+            return entries.first { it.javaDayOfWeek == date.dayOfWeek }
+        }
+
+        fun fromStored(raw: String?): IndonesianDayOfWeek? {
+            val cleaned = raw?.trim().orEmpty()
+            if (cleaned.isEmpty()) return null
+            return entries.firstOrNull {
+                it.name.equals(cleaned, ignoreCase = true) ||
+                    it.fullName.equals(cleaned, ignoreCase = true) ||
+                    it.shortLabel.equals(cleaned, ignoreCase = true)
+            }
+        }
+    }
+}
+
+enum class RoutineOffDayTreatment(val label: String, val shortDesc: String) {
+    TOTAL_REST(
+        label = "Istirahat Total",
+        shortDesc = "Tidak ada olahraga fisik — fokus pemulihan penuh"
+    ),
+    LIGHT_MOBILITY(
+        label = "Latihan Ringan / Mobilitas Saja",
+        shortDesc = "Maksimal jalan santai atau peregangan lembut tanpa beban berat"
+    );
+
+    companion object {
+        fun fromStored(raw: String?): RoutineOffDayTreatment {
+            val cleaned = raw?.trim().orEmpty()
+            return entries.firstOrNull {
+                it.name.equals(cleaned, ignoreCase = true) ||
+                    it.label.equals(cleaned, ignoreCase = true)
+            } ?: TOTAL_REST
+        }
+    }
+}
+
+data class ActiveTemporaryAgenda(
+    val note: String,
+    val endDate: LocalDate?,
+    val remainingDays: Int?
+) {
+    fun toPromptLine(): String {
+        return if (endDate != null) {
+            val dateText = DateTimeHelper.formatIndonesianDate(endDate)
+            val remainingText = when {
+                remainingDays == null || remainingDays <= 0 -> "berakhir hari ini"
+                else -> "sisa $remainingDays hari"
+            }
+            "Agenda sementara aktif sampai $dateText ($remainingText): $note"
+        } else {
+            "Agenda sementara aktif: $note"
+        }
+    }
+}
+
 @JsonClass(generateAdapter = true)
 data class AthleteProfile(
     val primaryGoal: AthleteGoal = AthleteGoal.DAILY_CONSISTENCY,
     val fitnessLevel: FitnessLevel = FitnessLevel.BEGINNER,
     val weeklyFrequencyDays: Int = 3,
     val availableEquipment: List<EquipmentOption> = listOf(EquipmentOption.BODYWEIGHT),
-    val bodyConditionNotes: String = ""
+    val bodyConditionNotes: String = "",
+    val routineOffDays: List<IndonesianDayOfWeek> = emptyList(),
+    val routineOffDayTreatment: RoutineOffDayTreatment = RoutineOffDayTreatment.TOTAL_REST,
+    val temporaryAgendaNote: String = "",
+    val temporaryAgendaEndDateIso: String? = null
 ) {
     fun normalized(): AthleteProfile {
         val safeEquipment = availableEquipment.distinct().ifEmpty { listOf(EquipmentOption.BODYWEIGHT) }
+        val safeOffDays = routineOffDays
+            .distinct()
+            .sortedBy { it.ordinal }
+        val cleanAgendaNote = temporaryAgendaNote.trim().take(240)
+        val parsedEnd = DateTimeHelper.parseLocalDateIso(temporaryAgendaEndDateIso)
+        val safeEndIso = if (cleanAgendaNote.isEmpty()) null else parsedEnd?.toString()
         return copy(
             weeklyFrequencyDays = weeklyFrequencyDays.coerceIn(2, 6),
             availableEquipment = safeEquipment,
-            bodyConditionNotes = bodyConditionNotes.trim().take(300)
+            bodyConditionNotes = bodyConditionNotes.trim().take(300),
+            routineOffDays = safeOffDays,
+            temporaryAgendaNote = cleanAgendaNote,
+            temporaryAgendaEndDateIso = safeEndIso
         )
     }
 
     fun hasEquipment(option: EquipmentOption): Boolean = option in availableEquipment
 
-    fun toPromptSummary(): String {
+    fun isRoutineOffDay(today: LocalDate = LocalDate.now()): Boolean {
+        val todayEnum = IndonesianDayOfWeek.fromLocalDate(today)
+        return todayEnum in routineOffDays
+    }
+
+    fun parsedTemporaryAgendaEndDate(): LocalDate? =
+        DateTimeHelper.parseLocalDateIso(temporaryAgendaEndDateIso)
+
+    fun hasExpiredTemporaryAgenda(today: LocalDate = LocalDate.now()): Boolean {
+        if (temporaryAgendaNote.isBlank()) return false
+        val endDate = parsedTemporaryAgendaEndDate() ?: return false
+        return today.isAfter(endDate)
+    }
+
+    fun activeTemporaryAgenda(today: LocalDate = LocalDate.now()): ActiveTemporaryAgenda? {
+        val cleanNote = temporaryAgendaNote.trim()
+        if (cleanNote.isEmpty()) return null
+        val endDate = parsedTemporaryAgendaEndDate()
+        if (endDate != null && today.isAfter(endDate)) {
+            return null
+        }
+        val remaining = endDate?.let { ChronoUnit.DAYS.between(today, it).toInt().coerceAtLeast(0) }
+        return ActiveTemporaryAgenda(
+            note = cleanNote,
+            endDate = endDate,
+            remainingDays = remaining
+        )
+    }
+
+    fun clearExpiredTemporaryAgenda(today: LocalDate = LocalDate.now()): AthleteProfile {
+        return if (hasExpiredTemporaryAgenda(today)) {
+            copy(temporaryAgendaNote = "", temporaryAgendaEndDateIso = null)
+        } else {
+            this
+        }
+    }
+
+    fun effectiveTodayReadinessCap(today: LocalDate = LocalDate.now()): ReadinessStatus? {
+        if (!isRoutineOffDay(today)) return null
+        return when (routineOffDayTreatment) {
+            RoutineOffDayTreatment.TOTAL_REST -> ReadinessStatus.WAJIB_ISTIRAHAT
+            RoutineOffDayTreatment.LIGHT_MOBILITY -> ReadinessStatus.PEMULIHAN_AKTIF
+        }
+    }
+
+    fun toPromptSummary(today: LocalDate = LocalDate.now()): String {
         val norm = normalized()
         val equipList = norm.availableEquipment.joinToString(", ") { it.label }
         val notesLine = norm.bodyConditionNotes.ifBlank { "Tidak ada keluhan khusus" }
+        val todayEnum = IndonesianDayOfWeek.fromLocalDate(today)
+        val isTodayOff = norm.isRoutineOffDay(today)
+        val offDaysText = if (norm.routineOffDays.isEmpty()) {
+            "Tidak ada"
+        } else {
+            "${norm.routineOffDays.joinToString(", ") { it.fullName }} (Perlakuan: ${norm.routineOffDayTreatment.label})"
+        }
+        val todayScheduleStatus = if (isTodayOff) {
+            "YA — Hari ini (${todayEnum.fullName}) termasuk hari rutin libur/puasa dengan perlakuan \"${norm.routineOffDayTreatment.label}\"."
+        } else {
+            "Bukan hari rutin libur/puasa."
+        }
+        val activeAgenda = norm.activeTemporaryAgenda(today)
+        val agendaLine = activeAgenda?.toPromptLine() ?: "Tidak ada agenda sementara yang aktif."
+
         return buildString {
             appendLine("- Target Utama: ${norm.primaryGoal.label}")
             appendLine("- Level Kebugaran: ${norm.fitnessLevel.label}")
             appendLine("- Target Frekuensi Mingguan: ${norm.weeklyFrequencyDays} hari/minggu")
             appendLine("- Alat yang Tersedia: $equipList")
-            append("- Catatan Kondisi Tubuh / Keluhan: $notesLine")
+            appendLine("- Catatan Kondisi Tubuh / Keluhan: $notesLine")
+            appendLine("- Hari Rutin Libur / Puasa: $offDaysText")
+            appendLine("- Status Jadwal Hari Ini: $todayScheduleStatus")
+            append("- Agenda Sementara: $agendaLine")
         }
     }
 
-    fun fingerprint(): String {
+    fun fingerprint(today: LocalDate = LocalDate.now()): String {
         val norm = normalized()
         val equipKey = norm.availableEquipment.map { it.name }.sorted().joinToString(",")
-        return "${norm.primaryGoal.name}|${norm.fitnessLevel.name}|${norm.weeklyFrequencyDays}|$equipKey|${norm.bodyConditionNotes.lowercase()}"
+        val offDaysKey = norm.routineOffDays.map { it.name }.sorted().joinToString(",")
+        val activeAgenda = norm.activeTemporaryAgenda(today)
+        val agendaKey = if (activeAgenda != null) {
+            "${activeAgenda.note.lowercase()}@${activeAgenda.endDate?.toString().orEmpty()}"
+        } else {
+            ""
+        }
+        return "${norm.primaryGoal.name}|${norm.fitnessLevel.name}|${norm.weeklyFrequencyDays}|$equipKey|${norm.bodyConditionNotes.lowercase()}|off=$offDaysKey|treat=${norm.routineOffDayTreatment.name}|ag=$agendaKey"
     }
 }
 

@@ -485,10 +485,10 @@ class CoachViewModel(
 
     fun saveAthleteProfile(profile: AthleteProfile) {
         viewModelScope.launch {
-            val clean = profile.normalized()
+            val clean = profile.clearExpiredTemporaryAgenda().normalized()
             localRepository.saveAthleteProfile(clean)
             invalidateDailyPlanCache()
-            snackbarMessage.value = "Profil Atlet tersimpan! Program latihan otomatis disesuaikan."
+            snackbarMessage.value = "Profil & Jadwal tersimpan! Program latihan otomatis dihitung ulang."
         }
     }
 

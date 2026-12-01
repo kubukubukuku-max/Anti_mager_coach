@@ -7,6 +7,8 @@ import com.example.model.AthleteProfile
 import com.example.model.DumbbellItem
 import com.example.model.EquipmentOption
 import com.example.model.FitnessLevel
+import com.example.model.IndonesianDayOfWeek
+import com.example.model.RoutineOffDayTreatment
 import com.example.model.RpeFeedbackRating
 import com.example.model.SessionSource
 import com.example.model.SportType
@@ -119,7 +121,11 @@ class AppBackupCodecTest {
             fitnessLevel = FitnessLevel.ADVANCED,
             weeklyFrequencyDays = 5,
             availableEquipment = listOf(EquipmentOption.RUNNING_SHOES, EquipmentOption.DUMBBELL),
-            bodyConditionNotes = "punggung bawah mudah pegal"
+            bodyConditionNotes = "punggung bawah mudah pegal",
+            routineOffDays = listOf(IndonesianDayOfWeek.MONDAY, IndonesianDayOfWeek.THURSDAY),
+            routineOffDayTreatment = RoutineOffDayTreatment.LIGHT_MOBILITY,
+            temporaryAgendaNote = "Sedang UAS kampus",
+            temporaryAgendaEndDateIso = "2026-12-16"
         )
         val evaluation = WorkoutEvaluation(
             id = "eval-101",
@@ -141,7 +147,7 @@ class AppBackupCodecTest {
             selectedAiProvider = AiProvider.GROQ,
             todayStatus = TodayStatus.FRESH,
             displayName = "Rina",
-            appVersion = "1.3.0",
+            appVersion = "1.4.0",
             athleteProfile = profile,
             workoutEvaluations = listOf(evaluation)
         )
@@ -150,6 +156,8 @@ class AppBackupCodecTest {
         assertFalse(json.contains("apiKey", ignoreCase = true))
         assertFalse(json.contains("gsk_"))
         assertTrue(json.contains("punggung bawah mudah pegal"))
+        assertTrue(json.contains("Sedang UAS kampus"))
+        assertTrue(json.contains("2026-12-16"))
         assertTrue(json.contains("eval-101"))
 
         val restored = AppBackupCodec.decodeFromJson(json).getOrThrow()
@@ -162,6 +170,16 @@ class AppBackupCodecTest {
             restored.athleteProfile.availableEquipment.toSet()
         )
         assertEquals("punggung bawah mudah pegal", restored.athleteProfile.bodyConditionNotes)
+        assertEquals(
+            listOf(IndonesianDayOfWeek.MONDAY, IndonesianDayOfWeek.THURSDAY),
+            restored.athleteProfile.routineOffDays
+        )
+        assertEquals(
+            RoutineOffDayTreatment.LIGHT_MOBILITY,
+            restored.athleteProfile.routineOffDayTreatment
+        )
+        assertEquals("Sedang UAS kampus", restored.athleteProfile.temporaryAgendaNote)
+        assertEquals("2026-12-16", restored.athleteProfile.temporaryAgendaEndDateIso)
 
         assertEquals(1, restored.workoutEvaluations.size)
         val restoredEval = restored.workoutEvaluations.first()
@@ -193,6 +211,8 @@ class AppBackupCodecTest {
         val restored = AppBackupCodec.decodeFromJson(v1Json).getOrThrow()
         assertTrue(restored.hasPreferencesSection)
         assertFalse(restored.hasAthleteProfileSection)
+        assertTrue(restored.athleteProfile.routineOffDays.isEmpty())
+        assertEquals("", restored.athleteProfile.temporaryAgendaNote)
         assertTrue(restored.workoutEvaluations.isEmpty())
     }
 }

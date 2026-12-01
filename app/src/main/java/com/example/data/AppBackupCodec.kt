@@ -8,6 +8,8 @@ import com.example.model.AthleteProfile
 import com.example.model.DumbbellItem
 import com.example.model.EquipmentOption
 import com.example.model.FitnessLevel
+import com.example.model.IndonesianDayOfWeek
+import com.example.model.RoutineOffDayTreatment
 import com.example.model.RpeFeedbackRating
 import com.example.model.SessionSource
 import com.example.model.SportType
@@ -141,7 +143,11 @@ object AppBackupCodec {
             "fitnessLevel" to cleanAthlete.fitnessLevel.name,
             "weeklyFrequencyDays" to cleanAthlete.weeklyFrequencyDays,
             "availableEquipment" to cleanAthlete.availableEquipment.map { it.name },
-            "bodyConditionNotes" to cleanAthlete.bodyConditionNotes
+            "bodyConditionNotes" to cleanAthlete.bodyConditionNotes,
+            "routineOffDays" to cleanAthlete.routineOffDays.map { it.name },
+            "routineOffDayTreatment" to cleanAthlete.routineOffDayTreatment.name,
+            "temporaryAgendaNote" to cleanAthlete.temporaryAgendaNote,
+            "temporaryAgendaEndDateIso" to cleanAthlete.temporaryAgendaEndDateIso.orEmpty()
         )
 
         val reminderMap = linkedMapOf<String, Any?>(
@@ -264,12 +270,26 @@ object AppBackupCodec {
             val rawEquip = (athleteMap["availableEquipment"] as? List<*>)
                 ?.mapNotNull { EquipmentOption.fromStored(it as? String) }
                 .orEmpty()
+            val rawOffDays = (athleteMap["routineOffDays"] as? List<*>)
+                ?.mapNotNull { IndonesianDayOfWeek.fromStored(it as? String) }
+                .orEmpty()
+            val offTreatment = RoutineOffDayTreatment.fromStored(
+                athleteMap["routineOffDayTreatment"] as? String
+            )
+            val tempNote = (athleteMap["temporaryAgendaNote"] as? String)?.trim()?.take(240).orEmpty()
+            val tempEndIso = (athleteMap["temporaryAgendaEndDateIso"] as? String)
+                ?.trim()
+                ?.takeIf { it.isNotEmpty() }
             AthleteProfile(
                 primaryGoal = AthleteGoal.fromStored(athleteMap["primaryGoal"] as? String),
                 fitnessLevel = FitnessLevel.fromStored(athleteMap["fitnessLevel"] as? String),
                 weeklyFrequencyDays = numberToInt(athleteMap["weeklyFrequencyDays"], 3).coerceIn(2, 6),
                 availableEquipment = rawEquip.ifEmpty { listOf(EquipmentOption.BODYWEIGHT) },
-                bodyConditionNotes = (athleteMap["bodyConditionNotes"] as? String)?.trim()?.take(300).orEmpty()
+                bodyConditionNotes = (athleteMap["bodyConditionNotes"] as? String)?.trim()?.take(300).orEmpty(),
+                routineOffDays = rawOffDays,
+                routineOffDayTreatment = offTreatment,
+                temporaryAgendaNote = tempNote,
+                temporaryAgendaEndDateIso = tempEndIso
             ).normalized()
         } else {
             AthleteProfile()

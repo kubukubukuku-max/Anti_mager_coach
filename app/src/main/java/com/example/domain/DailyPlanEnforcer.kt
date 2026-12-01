@@ -6,15 +6,18 @@ import com.example.model.AthleteGoal
 import com.example.model.AthleteProfile
 import com.example.model.DailyCoachPlan
 import com.example.model.EquipmentOption
+import com.example.model.IndonesianDayOfWeek
 import com.example.model.ModeWorkoutProgram
 import com.example.model.PlannedExercise
 import com.example.model.ReadinessStatus
+import com.example.model.RoutineOffDayTreatment
 import com.example.model.SportType
 import com.example.model.WeeklySplitDay
 import com.example.model.WorkoutEvaluation
 import com.example.model.WorkoutSession
 import com.squareup.moshi.Moshi
 import com.squareup.moshi.Types
+import java.time.LocalDate
 
 /**
  * Validator, parser JSON (Moshi pure-JVM), dan penjamin konsistensi 3 mode anti-kontradiksi
@@ -40,6 +43,7 @@ object DailyPlanEnforcer {
         athleteProfile: AthleteProfile,
         recentEvaluations: List<WorkoutEvaluation>
     ): String {
+        val today = DateTimeHelper.parseLocalDateIso(dateKey) ?: LocalDate.now()
         val sessionSig = sessions
             .sortedByDescending { DateTimeHelper.parseIsoToMillis(it.startedAtIso) ?: 0L }
             .take(15)
@@ -52,7 +56,7 @@ object DailyPlanEnforcer {
             .joinToString(";") {
                 "${it.id}:${it.rating.name}:${it.notes.orEmpty().trim().lowercase()}"
             }
-        return "v1|$dateKey|n=${sessions.size}|$sessionSig|prof=${athleteProfile.fingerprint()}|eval=$evalSig"
+        return "v2|$dateKey|n=${sessions.size}|$sessionSig|prof=${athleteProfile.fingerprint(today)}|eval=$evalSig"
     }
 
     fun buildEvaluationsPromptSection(
@@ -131,7 +135,8 @@ object DailyPlanEnforcer {
                 providerLabel = providerLabel,
                 generatedDateKey = dateKey
             )
-            enforceHierarchy(parsed, athleteProfile)
+            val planDate = DateTimeHelper.parseLocalDateIso(dateKey) ?: LocalDate.now()
+            enforceHierarchy(parsed, athleteProfile, planDate)
         } catch (_: Exception) {
             null
         }
@@ -139,20 +144,45 @@ object DailyPlanEnforcer {
 
     /**
      * Penjaga hierarki ketat di sisi Kotlin agar keputusan [ReadinessStatus] berlaku seragam
-     * pada ketiga mode (`senggang`, `waktuMepet`, `agakCapek`) tanpa kontradiksi.
+     * pada ketiga mode (`senggang`, `waktuMepet`, `agakCapek`) tanpa kontradiksi, serta mematuhi
+     * jadwal rutin libur/puasa dan penyesuaian agenda sementara.
      */
     fun enforceHierarchy(
         plan: DailyCoachPlan,
-        athleteProfile: AthleteProfile
+        athleteProfile: AthleteProfile,
+        today: LocalDate = DateTimeHelper.parseLocalDateIso(plan.generatedDateKey) ?: LocalDate.now()
     ): DailyCoachPlan {
         val cleanProfile = athleteProfile.normalized()
+        val offDayCap = cleanProfile.effectiveTodayReadinessCap(today)
+        val effectiveReadiness = when {
+            offDayCap == ReadinessStatus.WAJIB_ISTIRAHAT -> ReadinessStatus.WAJIB_ISTIRAHAT
+            offDayCap == ReadinessStatus.PEMULIHAN_AKTIF &&
+                plan.readinessStatus == ReadinessStatus.SIAP_LATIHAN -> ReadinessStatus.PEMULIHAN_AKTIF
+            else -> plan.readinessStatus
+        }
+        val todayIndoName = IndonesianDayOfWeek.fromLocalDate(today).fullName
+        val effectiveReason = when {
+            offDayCap == ReadinessStatus.WAJIB_ISTIRAHAT &&
+                !plan.readinessReason.contains("rutin", ignoreCase = true) &&
+                !plan.readinessReason.contains("libur", ignoreCase = true) &&
+                !plan.readinessReason.contains("puasa", ignoreCase = true) -> {
+                "Hari ini ($todayIndoName) adalah jadwal rutin libur/puasa (Istirahat Total) — fokus pemulihan penuh tanpa latihan berat."
+            }
+            offDayCap == ReadinessStatus.PEMULIHAN_AKTIF &&
+                plan.readinessStatus == ReadinessStatus.SIAP_LATIHAN -> {
+                "Hari ini ($todayIndoName) adalah jadwal rutin libur/puasa dengan perlakuan Latihan Ringan / Mobilitas Saja."
+            }
+            else -> plan.readinessReason.trim().ifEmpty { effectiveReadiness.shortSummary }
+        }
+        val activeAgenda = cleanProfile.activeTemporaryAgenda(today)
+
         val bodyNoteHint = if (cleanProfile.bodyConditionNotes.isNotBlank()) {
             " Tetap jaga area sensitif (${cleanProfile.bodyConditionNotes})."
         } else {
             ""
         }
 
-        val (safeSenggang, safeMepet, safeCapek) = when (plan.readinessStatus) {
+        val (safeSenggang, safeMepet, safeCapek) = when (effectiveReadiness) {
             ReadinessStatus.WAJIB_ISTIRAHAT -> {
                 val senggangRest = sanitizeRestMode(
                     program = plan.senggang,
@@ -243,7 +273,9 @@ object DailyPlanEnforcer {
                 } else {
                     plan.senggang.sportType
                 }
-                val senggangDur = plan.senggang.estimasiMenit.coerceIn(30, 45)
+                val minSenggang = if (activeAgenda != null) 20 else 30
+                val maxSenggang = if (activeAgenda != null) 32 else 45
+                val senggangDur = plan.senggang.estimasiMenit.coerceIn(minSenggang, maxSenggang)
                 val senggangClean = plan.senggang.copy(
                     judulSesi = plan.senggang.judulSesi.trim().ifEmpty { "Sesi Utama Terstruktur" },
                     fokusOtot = plan.senggang.fokusOtot.trim().ifEmpty { "Full Body Terstruktur" },
@@ -316,10 +348,11 @@ object DailyPlanEnforcer {
             }
         }
 
-        val safeWeekly = ensureSevenDaySplit(plan.rencanaMingguan, cleanProfile)
+        val safeWeekly = ensureSevenDaySplit(plan.rencanaMingguan, cleanProfile, today)
 
         return plan.copy(
-            readinessReason = plan.readinessReason.trim().ifEmpty { plan.readinessStatus.shortSummary },
+            readinessStatus = effectiveReadiness,
+            readinessReason = effectiveReason,
             senggang = safeSenggang,
             waktuMepet = safeMepet,
             agakCapek = safeCapek,
@@ -417,8 +450,11 @@ object DailyPlanEnforcer {
 
     fun ensureSevenDaySplit(
         incoming: List<WeeklySplitDay>,
-        profile: AthleteProfile
+        profile: AthleteProfile,
+        today: LocalDate = LocalDate.now()
     ): List<WeeklySplitDay> {
+        val cleanProfile = profile.normalized()
+        val offDaysByName = cleanProfile.routineOffDays.map { it.fullName }.toSet()
         val byDay = linkedMapOf<String, WeeklySplitDay>()
         for (item in incoming) {
             val matchedDay = DAYS_OF_WEEK.firstOrNull { day ->
@@ -432,17 +468,43 @@ object DailyPlanEnforcer {
                 )
             }
         }
-        val defaults = buildDefaultWeeklySplit(profile)
+        val defaults = buildDefaultWeeklySplit(cleanProfile, today)
         return DAYS_OF_WEEK.mapIndexed { idx, day ->
-            byDay[day] ?: defaults[idx]
+            if (day in offDaysByName) {
+                routineOffDaySplitEntry(day, cleanProfile.routineOffDayTreatment)
+            } else {
+                byDay[day] ?: defaults[idx]
+            }
         }
     }
 
-    fun buildDefaultWeeklySplit(profile: AthleteProfile): List<WeeklySplitDay> {
-        val freq = profile.weeklyFrequencyDays.coerceIn(2, 6)
-        val hasDumbbellOrGym = profile.hasEquipment(EquipmentOption.DUMBBELL) || profile.hasEquipment(EquipmentOption.GYM)
+    private fun routineOffDaySplitEntry(
+        day: String,
+        treatment: RoutineOffDayTreatment
+    ): WeeklySplitDay = when (treatment) {
+        RoutineOffDayTreatment.TOTAL_REST -> WeeklySplitDay(
+            hari = day,
+            fokus = "Istirahat Total (Hari Rutin)",
+            catatan = "Sesuai jadwal rutin libur/puasa: istirahat penuh tanpa latihan fisik."
+        )
+        RoutineOffDayTreatment.LIGHT_MOBILITY -> WeeklySplitDay(
+            hari = day,
+            fokus = "Latihan Ringan / Mobilitas",
+            catatan = "Sesuai jadwal rutin libur/puasa: jalan santai atau peregangan lembut saja."
+        )
+    }
+
+    fun buildDefaultWeeklySplit(
+        profile: AthleteProfile,
+        today: LocalDate = LocalDate.now()
+    ): List<WeeklySplitDay> {
+        val cleanProfile = profile.normalized()
+        val freq = cleanProfile.weeklyFrequencyDays.coerceIn(2, 6)
+        val hasDumbbellOrGym = cleanProfile.hasEquipment(EquipmentOption.DUMBBELL) || cleanProfile.hasEquipment(EquipmentOption.GYM)
         val strengthLabel = if (hasDumbbellOrGym) "Beban / Dumbbell" else "Bodyweight"
-        val cardioLabel = if (profile.hasEquipment(EquipmentOption.RUNNING_SHOES)) "Lari Zona 2 / Jalan Cepat" else "Jalan Cepat / Kardio Ringan"
+        val cardioLabel = if (cleanProfile.hasEquipment(EquipmentOption.RUNNING_SHOES)) "Lari Zona 2 / Jalan Cepat" else "Jalan Cepat / Kardio Ringan"
+        val activeAgenda = cleanProfile.activeTemporaryAgenda(today)
+        val offDaysByName = cleanProfile.routineOffDays.map { it.fullName }.toSet()
 
         val templates: List<Pair<String, String>> = when (profile.primaryGoal) {
             AthleteGoal.MUSCLE_GAIN -> when (freq) {
@@ -507,8 +569,17 @@ object DailyPlanEnforcer {
         }
 
         return DAYS_OF_WEEK.mapIndexed { idx, day ->
-            val (focus, note) = templates[idx]
-            WeeklySplitDay(hari = day, fokus = focus, catatan = note)
+            if (day in offDaysByName) {
+                routineOffDaySplitEntry(day, cleanProfile.routineOffDayTreatment)
+            } else {
+                val (focus, note) = templates[idx]
+                val adjustedNote = if (activeAgenda != null && !focus.contains("Istirahat", ignoreCase = true)) {
+                    "Mode realistis (${activeAgenda.note.take(28)}): jaga konsistensi durasi singkat."
+                } else {
+                    note
+                }
+                WeeklySplitDay(hari = day, fokus = focus, catatan = adjustedNote)
+            }
         }
     }
 

@@ -144,10 +144,15 @@ object CoachingEngine {
     ): DailyCoachPlan {
         val profile = athleteProfile.normalized()
         val insights = analyzeInsights(sessions, nowMillis)
+        val today = DateTimeHelper.toLocalDate(nowMillis)
+        val todayIndoFull = DateTimeHelper.formatIndonesianFullDate(today)
         val dateKey = DateTimeHelper.toLocalDateKey(nowMillis)
         val latestEval = recentEvaluations.maxByOrNull { it.evaluatedAtMillis }
         val latestEvalRecent = latestEval != null &&
             DateTimeHelper.calendarDaysBetween(latestEval.evaluatedAtMillis, nowMillis) in 0..2
+
+        val offDayCap = profile.effectiveTodayReadinessCap(today)
+        val activeAgenda = profile.activeTemporaryAgenda(today)
 
         val bodyNotesLower = profile.bodyConditionNotes.lowercase()
         val kneeSensitive = bodyNotesLower.contains("lutut") || bodyNotesLower.contains("knee") ||
@@ -163,6 +168,10 @@ object CoachingEngine {
         }
 
         val (readinessStatus, readinessReason) = when {
+            offDayCap == ReadinessStatus.WAJIB_ISTIRAHAT -> {
+                ReadinessStatus.WAJIB_ISTIRAHAT to
+                    "Hari ini ($todayIndoFull) adalah jadwal rutin libur/puasa (Istirahat Total) — fokus pemulihan penuh tanpa latihan berat."
+            }
             latestEvalRecent && latestEval?.rating == RpeFeedbackRating.HAS_PAIN -> {
                 val noteSnippet = latestEval.notes?.takeIf { it.isNotBlank() }?.let { " (\"$it\")" }.orEmpty()
                 ReadinessStatus.WAJIB_ISTIRAHAT to
@@ -175,6 +184,10 @@ object CoachingEngine {
             todayHeavySession -> {
                 ReadinessStatus.WAJIB_ISTIRAHAT to
                     "Hari ini sudah tercatat sesi berintensitas tinggi. Tutup hari dengan istirahat atau peregangan lembut saja."
+            }
+            offDayCap == ReadinessStatus.PEMULIHAN_AKTIF -> {
+                ReadinessStatus.PEMULIHAN_AKTIF to
+                    "Hari ini ($todayIndoFull) adalah jadwal rutin libur/puasa (Latihan Ringan / Mobilitas Saja)."
             }
             insights.consecutiveActiveDays >= 4 -> {
                 ReadinessStatus.PEMULIHAN_AKTIF to
@@ -191,6 +204,8 @@ object CoachingEngine {
             }
             else -> {
                 val reason = when {
+                    activeAgenda != null ->
+                        "Agenda '${activeAgenda.note}' aktif — fokus jaga konsistensi dengan durasi lebih singkat tanpa overload berat."
                     sessions.isEmpty() ->
                         "Siap memulai! Program disesuaikan untuk level ${profile.fitnessLevel.label} dengan target ${profile.primaryGoal.label}."
                     latestEvalRecent && latestEval?.rating == RpeFeedbackRating.TOO_LIGHT ->
@@ -206,7 +221,7 @@ object CoachingEngine {
             }
         }
 
-        val weeklyPlan = DailyPlanEnforcer.buildDefaultWeeklySplit(profile)
+        val weeklyPlan = DailyPlanEnforcer.buildDefaultWeeklySplit(profile, today)
 
         val rawPlan = when (readinessStatus) {
             ReadinessStatus.WAJIB_ISTIRAHAT -> {
@@ -286,8 +301,10 @@ object CoachingEngine {
             }
 
             ReadinessStatus.SIAP_LATIHAN -> {
-                val progressionBoost = insights.readyForProgression ||
-                    (latestEvalRecent && latestEval?.rating == RpeFeedbackRating.TOO_LIGHT)
+                val progressionBoost = activeAgenda == null && (
+                    insights.readyForProgression ||
+                        (latestEvalRecent && latestEval?.rating == RpeFeedbackRating.TOO_LIGHT)
+                    )
                 buildReadyUnifiedPlan(
                     profile = profile,
                     insights = insights,
@@ -296,12 +313,13 @@ object CoachingEngine {
                     dateKey = dateKey,
                     progressionBoost = progressionBoost,
                     kneeSensitive = kneeSensitive,
-                    lowerBackSensitive = lowerBackSensitive
+                    lowerBackSensitive = lowerBackSensitive,
+                    hasActiveTemporaryAgenda = activeAgenda != null
                 )
             }
         }
 
-        return DailyPlanEnforcer.enforceHierarchy(rawPlan, profile)
+        return DailyPlanEnforcer.enforceHierarchy(rawPlan, profile, today)
     }
 
     private fun buildReadyUnifiedPlan(
@@ -312,17 +330,19 @@ object CoachingEngine {
         dateKey: String,
         progressionBoost: Boolean,
         kneeSensitive: Boolean,
-        lowerBackSensitive: Boolean
+        lowerBackSensitive: Boolean,
+        hasActiveTemporaryAgenda: Boolean
     ): DailyCoachPlan {
         val hasDumbbell = profile.hasEquipment(EquipmentOption.DUMBBELL) || profile.hasEquipment(EquipmentOption.GYM)
         val hasPullUpBar = profile.hasEquipment(EquipmentOption.PULL_UP_BAR)
         val hasBand = profile.hasEquipment(EquipmentOption.RESISTANCE_BAND)
         val hasRunningShoes = profile.hasEquipment(EquipmentOption.RUNNING_SHOES)
 
-        val setsFull = when (profile.fitnessLevel) {
-            FitnessLevel.BEGINNER -> if (progressionBoost) "3 set" else "3 set"
-            FitnessLevel.INTERMEDIATE -> if (progressionBoost) "4 set" else "3 set"
-            FitnessLevel.ADVANCED -> "4 set"
+        val setsFull = when {
+            hasActiveTemporaryAgenda -> "2-3 set"
+            profile.fitnessLevel == FitnessLevel.BEGINNER -> "3 set"
+            profile.fitnessLevel == FitnessLevel.INTERMEDIATE -> if (progressionBoost) "4 set" else "3 set"
+            else -> "4 set"
         }
         val repsFull = when {
             progressionBoost -> "12-14 rep"
@@ -396,9 +416,13 @@ object CoachingEngine {
                     judulSesi = fullTitle,
                     fokusOtot = "Kardio Zona 2 & Core",
                     sportType = cardioSport,
-                    estimasiMenit = 35,
+                    estimasiMenit = if (hasActiveTemporaryAgenda) 24 else 35,
                     pemanasanSingkat = "Jalan santai 3 menit dilanjutkan ayunan kaki dan rotasi pergelangan 2 menit.",
-                    catatanSingkat = "Membangun stamina jantung secara nyaman sesuai target ${profile.primaryGoal.label}.$progressionText$conditionReminder",
+                    catatanSingkat = if (hasActiveTemporaryAgenda) {
+                        "Mode realistis selama agenda sementara: durasi dipadatkan agar konsistensi terjaga tanpa menguras waktu.$conditionReminder"
+                    } else {
+                        "Membangun stamina jantung secara nyaman sesuai target ${profile.primaryGoal.label}.$progressionText$conditionReminder"
+                    },
                     daftarGerakan = fullExercises
                 ),
                 waktuMepet = ModeWorkoutProgram(
@@ -556,9 +580,17 @@ object CoachingEngine {
                 judulSesi = if (upperFocus) "Penguatan Upper Body & Core" else "Full Body Terstruktur",
                 fokusOtot = focusLabel,
                 sportType = SportType.DUMBBELL,
-                estimasiMenit = if (profile.fitnessLevel == FitnessLevel.BEGINNER) 32 else 40,
+                estimasiMenit = when {
+                    hasActiveTemporaryAgenda -> 24
+                    profile.fitnessLevel == FitnessLevel.BEGINNER -> 32
+                    else -> 40
+                },
                 pemanasanSingkat = "Pemanasan dinamis 5 menit: arm circle, torso twist, dan 1 set pemanasan tanpa beban.",
-                catatanSingkat = "Program penuh sesuai alatmu untuk target ${profile.primaryGoal.label}.$progressionText$conditionReminder",
+                catatanSingkat = if (hasActiveTemporaryAgenda) {
+                    "Mode realistis selama agenda sementara: fokus menjaga ritme harian dengan durasi singkat tanpa overload berat.$conditionReminder"
+                } else {
+                    "Program penuh sesuai alatmu untuk target ${profile.primaryGoal.label}.$progressionText$conditionReminder"
+                },
                 daftarGerakan = fullExercises
             ),
             waktuMepet = ModeWorkoutProgram(

@@ -6,6 +6,8 @@ import com.example.model.AthleteGoal
 import com.example.model.AthleteProfile
 import com.example.model.EquipmentOption
 import com.example.model.FitnessLevel
+import com.example.model.IndonesianDayOfWeek
+import com.example.model.RoutineOffDayTreatment
 import com.example.model.RpeFeedbackRating
 import com.example.model.SessionSource
 import com.example.model.SportType
@@ -509,5 +511,59 @@ class AiCoachServiceTest {
         assertTrue(weeklyPrompt.contains("Tambah Massa Otot"))
         assertTrue(weeklyPrompt.contains("lutut kanan sensitif"))
         assertTrue(weeklyPrompt.contains("Berat Banget"))
+    }
+
+    @Test
+    fun unifiedAndWeeklyPromptsIncludeDeviceDateOffDaysActiveAgendaAndExcludeExpiredAgenda() {
+        val nowMillis = 1_764_662_400_000L // Dec 2, 2025 (Selasa) in UTC; check dynamically via DateTimeHelper
+        val today = DateTimeHelper.toLocalDate(nowMillis)
+        val todayIndo = DateTimeHelper.formatIndonesianFullDate(today)
+        val todayEnum = IndonesianDayOfWeek.fromLocalDate(today)
+        val endDateActive = today.plusDays(14)
+
+        val activeAgendaProfile = AthleteProfile(
+            primaryGoal = AthleteGoal.DAILY_CONSISTENCY,
+            fitnessLevel = FitnessLevel.INTERMEDIATE,
+            weeklyFrequencyDays = 4,
+            routineOffDays = listOf(todayEnum),
+            routineOffDayTreatment = RoutineOffDayTreatment.TOTAL_REST,
+            temporaryAgendaNote = "Sedang UAS kampus",
+            temporaryAgendaEndDateIso = endDateActive.toString()
+        )
+
+        val promptActive = AiCoachService.buildUnifiedDailyUserPrompt(
+            sessions = emptyList(),
+            athleteProfile = activeAgendaProfile,
+            recentEvaluations = emptyList(),
+            nowMillis = nowMillis
+        )
+        assertTrue(promptActive.contains("Hari ini: $todayIndo"))
+        assertTrue(promptActive.contains(todayEnum.fullName))
+        assertTrue(promptActive.contains("Istirahat Total"))
+        assertTrue(promptActive.contains("YA — Hari ini (${todayEnum.fullName})"))
+        assertTrue(promptActive.contains("Sedang UAS kampus"))
+        assertTrue(promptActive.contains("sisa 14 hari"))
+
+        // Expired agenda (ended yesterday) must NOT be included in AI prompt
+        val expiredAgendaProfile = activeAgendaProfile.copy(
+            temporaryAgendaNote = "Agenda kadaluarsa rahasia",
+            temporaryAgendaEndDateIso = today.minusDays(1).toString()
+        )
+        val promptExpired = AiCoachService.buildUnifiedDailyUserPrompt(
+            sessions = emptyList(),
+            athleteProfile = expiredAgendaProfile,
+            recentEvaluations = emptyList(),
+            nowMillis = nowMillis
+        )
+        assertFalse(promptExpired.contains("Agenda kadaluarsa rahasia"))
+        assertTrue(promptExpired.contains("Tidak ada agenda sementara yang aktif"))
+
+        val weeklyPromptActive = AiCoachService.buildWeeklyUserPrompt(
+            sessions = emptyList(),
+            nowMillis = nowMillis,
+            athleteProfile = activeAgendaProfile
+        )
+        assertTrue(weeklyPromptActive.contains("Hari ini: $todayIndo"))
+        assertTrue(weeklyPromptActive.contains("Sedang UAS kampus"))
     }
 }

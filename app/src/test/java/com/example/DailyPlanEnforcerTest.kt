@@ -8,9 +8,11 @@ import com.example.model.AthleteProfile
 import com.example.model.DailyCoachPlan
 import com.example.model.EquipmentOption
 import com.example.model.FitnessLevel
+import com.example.model.IndonesianDayOfWeek
 import com.example.model.ModeWorkoutProgram
 import com.example.model.PlannedExercise
 import com.example.model.ReadinessStatus
+import com.example.model.RoutineOffDayTreatment
 import com.example.model.RpeFeedbackRating
 import com.example.model.SessionSource
 import com.example.model.SportType
@@ -21,8 +23,11 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.time.LocalDate
+import java.time.ZoneId
 
 class DailyPlanEnforcerTest {
 
@@ -349,5 +354,88 @@ class DailyPlanEnforcerTest {
         assertTrue(freshPlan.agakCapek.estimasiMenit in 10..15)
         assertTrue(freshPlan.senggang.daftarGerakan.isNotEmpty())
         assertEquals(7, freshPlan.rencanaMingguan.size)
+    }
+
+    @Test
+    fun temporaryAgendaAutoExpiresPastEndDateAndReducesLoadWhileActive() {
+        val today = LocalDate.of(2026, 12, 2) // Wednesday
+        val activeProfile = defaultProfile.copy(
+            temporaryAgendaNote = "Sedang UAS kampus",
+            temporaryAgendaEndDateIso = "2026-12-16"
+        )
+        assertFalse(activeProfile.hasExpiredTemporaryAgenda(today))
+        val active = activeProfile.activeTemporaryAgenda(today)
+        assertNotNull(active)
+        assertEquals(14, active!!.remainingDays)
+        assertTrue(active.toPromptLine().contains("16 Desember 2026 (sisa 14 hari): Sedang UAS kampus"))
+
+        // Past end date -> auto-expired
+        val dayAfterEnd = LocalDate.of(2026, 12, 17)
+        assertTrue(activeProfile.hasExpiredTemporaryAgenda(dayAfterEnd))
+        assertNull(activeProfile.activeTemporaryAgenda(dayAfterEnd))
+        val cleared = activeProfile.clearExpiredTemporaryAgenda(dayAfterEnd)
+        assertEquals("", cleared.temporaryAgendaNote)
+        assertNull(cleared.temporaryAgendaEndDateIso)
+
+        // Active temporary agenda keeps offline session concise & realistic (<= 30 min)
+        val wedMillis = today.atTime(9, 0).atZone(ZoneId.systemDefault()).toInstant().toEpochMilli()
+        val busyPlan = CoachingEngine.generateUnifiedDailyPlan(
+            sessions = emptyList(),
+            athleteProfile = activeProfile,
+            recentEvaluations = emptyList(),
+            nowMillis = wedMillis
+        )
+        assertEquals(ReadinessStatus.SIAP_LATIHAN, busyPlan.readinessStatus)
+        assertTrue(busyPlan.senggang.estimasiMenit in 20..30)
+        assertTrue(busyPlan.readinessReason.contains("Sedang UAS kampus"))
+    }
+
+    @Test
+    fun routineOffDaysEnforceRestOrMobilityTodayAndInSevenDayWeeklyPlan() {
+        val wednesday = LocalDate.of(2026, 12, 2) // Rabu
+        val wedMillis = wednesday.atTime(9, 0).atZone(ZoneId.systemDefault()).toInstant().toEpochMilli()
+
+        // Case 1: TOTAL_REST on Wednesday forces WAJIB_ISTIRAHAT even if AI proposed SIAP_LATIHAN
+        val totalRestProfile = defaultProfile.copy(
+            routineOffDays = listOf(IndonesianDayOfWeek.MONDAY, IndonesianDayOfWeek.WEDNESDAY),
+            routineOffDayTreatment = RoutineOffDayTreatment.TOTAL_REST
+        )
+        val aiReadyPlan = DailyCoachPlan(
+            readinessStatus = ReadinessStatus.SIAP_LATIHAN,
+            readinessReason = "Energi penuh",
+            senggang = ModeWorkoutProgram("Dumbbell Heavy", "Full Body", SportType.DUMBBELL, 40, "", "", emptyList()),
+            waktuMepet = ModeWorkoutProgram("Dumbbell Quick", "Full Body", SportType.DUMBBELL, 15, "", "", emptyList()),
+            agakCapek = ModeWorkoutProgram("Walk Light", "Kardio", SportType.WALKING, 12, "", "", emptyList()),
+            rencanaMingguan = emptyList()
+        )
+        val enforcedRest = DailyPlanEnforcer.enforceHierarchy(aiReadyPlan, totalRestProfile, wednesday)
+        assertEquals(ReadinessStatus.WAJIB_ISTIRAHAT, enforcedRest.readinessStatus)
+        assertEquals(SportType.REST, enforcedRest.senggang.sportType)
+        assertEquals(SportType.REST, enforcedRest.waktuMepet.sportType)
+        assertEquals(0, enforcedRest.agakCapek.estimasiMenit)
+        assertTrue(enforcedRest.rencanaMingguan.first { it.hari == "Senin" }.fokus.contains("Istirahat Total"))
+        assertTrue(enforcedRest.rencanaMingguan.first { it.hari == "Rabu" }.fokus.contains("Istirahat Total"))
+
+        // Offline CoachingEngine must also enforce WAJIB_ISTIRAHAT on Wednesday
+        val offlineRest = CoachingEngine.generateUnifiedDailyPlan(
+            sessions = emptyList(),
+            athleteProfile = totalRestProfile,
+            nowMillis = wedMillis
+        )
+        assertEquals(ReadinessStatus.WAJIB_ISTIRAHAT, offlineRest.readinessStatus)
+
+        // Case 2: LIGHT_MOBILITY on Wednesday caps SIAP_LATIHAN to PEMULIHAN_AKTIF
+        val mobilityProfile = totalRestProfile.copy(
+            routineOffDayTreatment = RoutineOffDayTreatment.LIGHT_MOBILITY
+        )
+        val enforcedMobility = DailyPlanEnforcer.enforceHierarchy(aiReadyPlan, mobilityProfile, wednesday)
+        assertEquals(ReadinessStatus.PEMULIHAN_AKTIF, enforcedMobility.readinessStatus)
+        assertTrue(enforcedMobility.senggang.sportType in setOf(SportType.WALKING, SportType.REST))
+        assertTrue(enforcedMobility.rencanaMingguan.first { it.hari == "Rabu" }.fokus.contains("Ringan / Mobilitas"))
+
+        // Cache key changes when routineOffDays changes
+        val baseKey = DailyPlanEnforcer.computeCacheKey("2026-12-02", emptyList(), defaultProfile, emptyList())
+        val offDayKey = DailyPlanEnforcer.computeCacheKey("2026-12-02", emptyList(), mobilityProfile, emptyList())
+        assertNotEquals(baseKey, offDayKey)
     }
 }

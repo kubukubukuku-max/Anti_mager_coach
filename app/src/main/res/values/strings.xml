@@ -200,6 +200,19 @@
     <string name="athlete_equipment_label">Alat yang Tersedia (bisa pilih lebih dari satu)</string>
     <string name="athlete_body_notes_label">Catatan Kondisi Tubuh / Keluhan (Opsional)</string>
     <string name="athlete_body_notes_placeholder">Contoh: lutut kanan sensitif, punggung bawah mudah pegal</string>
+    <string name="athlete_schedule_section_title">Jadwal &amp; Ketersediaan</string>
+    <string name="athlete_schedule_section_subtitle">AI Coach menyesuaikan program hari ini &amp; rencana mingguan agar selaras dengan jadwal rutin dan kesibukanmu.</string>
+    <string name="athlete_off_days_label">Hari Rutin Libur / Puasa (bisa pilih lebih dari satu)</string>
+    <string name="athlete_off_day_treatment_label">Perlakuan di Hari Libur / Puasa</string>
+    <string name="athlete_temp_agenda_label">Agenda / Kondisi Sementara (Bertanggal)</string>
+    <string name="athlete_temp_agenda_placeholder">Misal: Sedang UAS kampus, jadwal padat, atau perjalanan</string>
+    <string name="athlete_temp_agenda_pick_date">Pilih Tanggal Berakhir</string>
+    <string name="athlete_temp_agenda_plus_7">+7 hari</string>
+    <string name="athlete_temp_agenda_plus_14">+14 hari</string>
+    <string name="athlete_temp_agenda_clear">Hapus Agenda</string>
+    <string name="athlete_temp_agenda_expired_notice">Agenda sementara sebelumnya (\"%1$s\") sudah selesai &amp; otomatis dikosongkan.</string>
+    <string name="athlete_temp_agenda_date_picker_title">Pilih Tanggal Berakhir Agenda</string>
+    <string name="action_select_date">Pilih</string>
     <string name="action_save_athlete_profile">Simpan Profil Atlet</string>
     <string name="action_athlete_profile_saved">Profil Atlet Tersimpan ✓</string>
 

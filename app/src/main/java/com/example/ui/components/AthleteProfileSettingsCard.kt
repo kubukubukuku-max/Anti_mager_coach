@@ -45,7 +45,10 @@ import com.example.model.AthleteGoal
 import com.example.model.AthleteProfile
 import com.example.model.EquipmentOption
 import com.example.model.FitnessLevel
+import com.example.model.IndonesianDayOfWeek
+import com.example.model.RoutineOffDayTreatment
 import com.example.ui.theme.AntiMagerTheme
+import java.time.LocalDate
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -56,6 +59,10 @@ fun AthleteProfileSettingsCard(
 ) {
     val extendedColors = AntiMagerTheme.extendedColors
 
+    val today = remember { LocalDate.now() }
+    val isSavedAgendaExpired = savedProfile.hasExpiredTemporaryAgenda(today)
+    val expiredAgendaNote = if (isSavedAgendaExpired) savedProfile.temporaryAgendaNote.trim() else null
+
     var selectedGoal by remember(savedProfile) { mutableStateOf(savedProfile.primaryGoal) }
     var selectedLevel by remember(savedProfile) { mutableStateOf(savedProfile.fitnessLevel) }
     var frequencyDays by remember(savedProfile) { mutableIntStateOf(savedProfile.weeklyFrequencyDays.coerceIn(2, 6)) }
@@ -63,6 +70,14 @@ fun AthleteProfileSettingsCard(
         mutableStateOf(savedProfile.availableEquipment.toSet().ifEmpty { setOf(EquipmentOption.BODYWEIGHT) })
     }
     var bodyNotes by remember(savedProfile) { mutableStateOf(savedProfile.bodyConditionNotes) }
+    var selectedOffDays by remember(savedProfile) { mutableStateOf(savedProfile.routineOffDays.toSet()) }
+    var selectedTreatment by remember(savedProfile) { mutableStateOf(savedProfile.routineOffDayTreatment) }
+    var tempAgendaNote by remember(savedProfile) {
+        mutableStateOf(if (isSavedAgendaExpired) "" else savedProfile.temporaryAgendaNote)
+    }
+    var tempAgendaEndDate by remember(savedProfile) {
+        mutableStateOf(if (isSavedAgendaExpired) null else savedProfile.parsedTemporaryAgendaEndDate())
+    }
 
     LaunchedEffect(savedProfile) {
         selectedGoal = savedProfile.primaryGoal
@@ -70,6 +85,11 @@ fun AthleteProfileSettingsCard(
         frequencyDays = savedProfile.weeklyFrequencyDays.coerceIn(2, 6)
         selectedEquipment = savedProfile.availableEquipment.toSet().ifEmpty { setOf(EquipmentOption.BODYWEIGHT) }
         bodyNotes = savedProfile.bodyConditionNotes
+        selectedOffDays = savedProfile.routineOffDays.toSet()
+        selectedTreatment = savedProfile.routineOffDayTreatment
+        val expired = savedProfile.hasExpiredTemporaryAgenda(today)
+        tempAgendaNote = if (expired) "" else savedProfile.temporaryAgendaNote
+        tempAgendaEndDate = if (expired) null else savedProfile.parsedTemporaryAgendaEndDate()
     }
 
     val draftProfile = AthleteProfile(
@@ -77,9 +97,13 @@ fun AthleteProfileSettingsCard(
         fitnessLevel = selectedLevel,
         weeklyFrequencyDays = frequencyDays,
         availableEquipment = EquipmentOption.entries.filter { it in selectedEquipment },
-        bodyConditionNotes = bodyNotes
+        bodyConditionNotes = bodyNotes,
+        routineOffDays = IndonesianDayOfWeek.entries.filter { it in selectedOffDays },
+        routineOffDayTreatment = selectedTreatment,
+        temporaryAgendaNote = tempAgendaNote,
+        temporaryAgendaEndDateIso = tempAgendaEndDate?.toString()
     ).normalized()
-    val hasChanges = draftProfile != savedProfile.normalized()
+    val hasChanges = draftProfile != savedProfile.clearExpiredTemporaryAgenda(today).normalized()
 
     Surface(
         shape = RoundedCornerShape(16.dp),
@@ -340,6 +364,30 @@ fun AthleteProfileSettingsCard(
                         .testTag("athlete_body_notes_input")
                 )
             }
+
+            // 6. Jadwal & Ketersediaan
+            AthleteScheduleAvailabilitySection(
+                selectedOffDays = selectedOffDays,
+                onToggleOffDay = { day ->
+                    selectedOffDays = if (day in selectedOffDays) {
+                        selectedOffDays - day
+                    } else {
+                        selectedOffDays + day
+                    }
+                },
+                selectedTreatment = selectedTreatment,
+                onSelectTreatment = { selectedTreatment = it },
+                tempAgendaNote = tempAgendaNote,
+                onTempAgendaNoteChange = { tempAgendaNote = it },
+                tempAgendaEndDate = tempAgendaEndDate,
+                onTempAgendaEndDateChange = { tempAgendaEndDate = it },
+                expiredPreviousAgendaNote = expiredAgendaNote,
+                onClearAgenda = {
+                    tempAgendaNote = ""
+                    tempAgendaEndDate = null
+                },
+                today = today
+            )
 
             Button(
                 onClick = { onSaveProfile(draftProfile) },

@@ -1,6 +1,10 @@
 package com.example.domain
 
 import java.text.SimpleDateFormat
+import java.time.DayOfWeek
+import java.time.Instant
+import java.time.LocalDate
+import java.time.ZoneId
 import java.util.Calendar
 import java.util.Date
 import java.util.Locale
@@ -30,9 +34,52 @@ object DateTimeHelper {
         "Jul", "Agu", "Sep", "Okt", "Nov", "Des"
     )
 
+    private val indonesianMonthsFull = arrayOf(
+        "Januari", "Februari", "Maret", "April", "Mei", "Juni",
+        "Juli", "Agustus", "September", "Oktober", "November", "Desember"
+    )
+
     private val indonesianDaysShort = arrayOf(
         "Min", "Sen", "Sel", "Rab", "Kam", "Jum", "Sab"
     )
+
+    fun toLocalDate(millis: Long = System.currentTimeMillis()): LocalDate {
+        return Instant.ofEpochMilli(millis).atZone(ZoneId.systemDefault()).toLocalDate()
+    }
+
+    fun parseLocalDateIso(isoDate: String?): LocalDate? {
+        val trimmed = isoDate?.trim().orEmpty()
+        if (trimmed.isEmpty()) return null
+        return try {
+            LocalDate.parse(trimmed)
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    fun formatIndonesianDayName(dayOfWeek: DayOfWeek): String = when (dayOfWeek) {
+        DayOfWeek.MONDAY -> "Senin"
+        DayOfWeek.TUESDAY -> "Selasa"
+        DayOfWeek.WEDNESDAY -> "Rabu"
+        DayOfWeek.THURSDAY -> "Kamis"
+        DayOfWeek.FRIDAY -> "Jumat"
+        DayOfWeek.SATURDAY -> "Sabtu"
+        DayOfWeek.SUNDAY -> "Minggu"
+    }
+
+    fun formatIndonesianDate(date: LocalDate): String {
+        val monthFull = indonesianMonthsFull[date.monthValue - 1]
+        return "${date.dayOfMonth} $monthFull ${date.year}"
+    }
+
+    fun formatIndonesianShortDate(date: LocalDate): String {
+        val monthShort = indonesianMonths[date.monthValue - 1]
+        return "${date.dayOfMonth} $monthShort ${date.year}"
+    }
+
+    fun formatIndonesianFullDate(date: LocalDate): String {
+        return "${formatIndonesianDayName(date.dayOfWeek)}, ${formatIndonesianDate(date)}"
+    }
 
     fun formatNowIso(nowMillis: Long = System.currentTimeMillis()): String {
         val formatter = SimpleDateFormat(isoOutputPattern, Locale.US)
