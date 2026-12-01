@@ -93,4 +93,21 @@ class UpdateCheckerTest {
         assertFalse(UpdateChecker.isTrustedGitHubUrl("https://evil.example.com/app.apk"))
         assertFalse(UpdateChecker.isTrustedGitHubUrl("javascript:alert(1)"))
     }
+
+    @Test
+    fun evaluateRelease_returnsErrorWhenNoApkAssetAttached() {
+        val result = UpdateChecker.evaluateRelease(
+            rawTag = "v1.4.1",
+            rawBody = "Rilis baru tanpa APK",
+            assets = listOf(
+                UpdateChecker.ReleaseAsset(
+                    name = "source.zip",
+                    downloadUrl = "https://github.com/kubukubukuku-max/Anti_mager_coach/archive/refs/tags/v1.4.1.zip"
+                )
+            ),
+            htmlUrl = "https://github.com/kubukubukuku-max/Anti_mager_coach/releases/tag/v1.4.1",
+            currentVersion = "1.4.0"
+        )
+        assertTrue(result is UpdateCheckResult.Error)
+    }
 }

@@ -1,16 +1,26 @@
 package com.example
 
 import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
+import android.provider.Settings
+import androidx.core.content.FileProvider
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
+import java.io.BufferedInputStream
 import java.io.BufferedReader
+import java.io.File
+import java.io.FileOutputStream
 import java.io.InputStreamReader
 import java.net.HttpURLConnection
 import java.net.URI
 import java.net.URL
+import kotlin.coroutines.coroutineContext
 
 sealed class UpdateCheckResult {
     data class UpdateAvailable(
@@ -33,9 +43,14 @@ object UpdateChecker {
     const val GITHUB_LATEST_RELEASE_URL =
         "https://api.github.com/repos/kubukubukuku-max/Anti_mager_coach/releases/latest"
 
-    private const val CONNECT_TIMEOUT_MS = 10_000
-    private const val READ_TIMEOUT_MS = 10_000
+    const val UPDATE_APK_FILENAME = "update.apk"
+    private const val UPDATE_APK_PART_FILENAME = "update.apk.part"
+    private const val CONNECT_TIMEOUT_MS = 15_000
+    private const val READ_TIMEOUT_MS = 30_000
     private const val MAX_RESPONSE_CHARS = 512 * 1024
+    private const val MAX_REDIRECTS = 5
+    private const val DOWNLOAD_BUFFER_SIZE = 16 * 1024
+    private const val PROGRESS_EMIT_BYTE_STEP = 64 * 1024L
 
     fun getInstalledVersionName(context: Context): String {
         return try {
@@ -51,6 +66,38 @@ object UpdateChecker {
             packageInfo.versionName?.takeIf { it.isNotBlank() } ?: BuildConfig.VERSION_NAME
         } catch (_: Exception) {
             BuildConfig.VERSION_NAME
+        }
+    }
+
+    fun getUpdateApkFile(context: Context): File = File(context.cacheDir, UPDATE_APK_FILENAME)
+
+    fun canRequestPackageInstalls(context: Context): Boolean {
+        return try {
+            context.packageManager.canRequestPackageInstalls()
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    fun createUnknownSourcesSettingsIntent(context: Context): Intent {
+        return Intent(
+            Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+            Uri.parse("package:${context.packageName}")
+        ).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+    }
+
+    fun createInstallApkIntent(context: Context, apkFile: File): Intent {
+        val apkUri = FileProvider.getUriForFile(
+            context,
+            "${context.packageName}.fileprovider",
+            apkFile
+        )
+        return Intent(Intent.ACTION_VIEW).apply {
+            setDataAndType(apkUri, "application/vnd.android.package-archive")
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
     }
 
@@ -87,6 +134,141 @@ object UpdateChecker {
         } finally {
             connection?.disconnect()
         }
+    }
+
+    suspend fun downloadApkToCache(
+        context: Context,
+        apkUrl: String,
+        onProgress: (percent: Int?, downloadedBytes: Long, totalBytes: Long) -> Unit
+    ): Result<File> = withContext(Dispatchers.IO) {
+        val cleanUrl = apkUrl.trim()
+        if (!isTrustedGitHubUrl(cleanUrl)) {
+            return@withContext Result.failure(
+                IllegalArgumentException("Tautan file APK tidak berasal dari domain GitHub resmi.")
+            )
+        }
+
+        val targetFile = getUpdateApkFile(context)
+        val partFile = File(context.cacheDir, UPDATE_APK_PART_FILENAME)
+        runCatching { partFile.delete() }
+        runCatching { targetFile.delete() }
+
+        var connection: HttpURLConnection? = null
+        try {
+            val userAgent = "Anti-Mager-Coach-Android/${getInstalledVersionName(context)}"
+            connection = openFollowingHttpsRedirects(cleanUrl, userAgent)
+
+            val responseCode = connection.responseCode
+            if (responseCode !in 200..299) {
+                return@withContext Result.failure(
+                    IllegalStateException("Gagal mengunduh APK (HTTP $responseCode).")
+                )
+            }
+
+            val totalBytes = connection.contentLengthLong.takeIf { it > 0L }
+                ?: connection.getHeaderField("Content-Length")?.toLongOrNull()?.takeIf { it > 0L }
+                ?: -1L
+
+            var downloadedBytes = 0L
+            var lastEmittedPercent = -1
+            var lastEmittedBytes = 0L
+
+            onProgress(if (totalBytes > 0L) 0 else null, 0L, totalBytes)
+
+            BufferedInputStream(connection.inputStream, DOWNLOAD_BUFFER_SIZE).use { input ->
+                FileOutputStream(partFile).use { output ->
+                    val buffer = ByteArray(DOWNLOAD_BUFFER_SIZE)
+                    while (true) {
+                        coroutineContext.ensureActive()
+                        val read = input.read(buffer)
+                        if (read == -1) break
+                        output.write(buffer, 0, read)
+                        downloadedBytes += read
+
+                        if (totalBytes > 0L) {
+                            val percent = ((downloadedBytes * 100L) / totalBytes)
+                                .toInt()
+                                .coerceIn(0, 100)
+                            if (percent != lastEmittedPercent) {
+                                lastEmittedPercent = percent
+                                onProgress(percent, downloadedBytes, totalBytes)
+                            }
+                        } else if (downloadedBytes - lastEmittedBytes >= PROGRESS_EMIT_BYTE_STEP) {
+                            lastEmittedBytes = downloadedBytes
+                            onProgress(null, downloadedBytes, totalBytes)
+                        }
+                    }
+                    output.flush()
+                }
+            }
+
+            if (!partFile.exists() || partFile.length() <= 0L) {
+                return@withContext Result.failure(
+                    IllegalStateException("File APK yang diunduh kosong.")
+                )
+            }
+
+            if (!partFile.renameTo(targetFile)) {
+                partFile.copyTo(targetFile, overwrite = true)
+                partFile.delete()
+            }
+
+            onProgress(100, downloadedBytes, if (totalBytes > 0L) totalBytes else downloadedBytes)
+            Result.success(targetFile)
+        } catch (ce: CancellationException) {
+            runCatching { partFile.delete() }
+            throw ce
+        } catch (e: Exception) {
+            runCatching { partFile.delete() }
+            Result.failure(
+                IllegalStateException(
+                    e.message?.takeIf { it.isNotBlank() }
+                        ?: "Gagal mengunduh pembaruan. Periksa koneksi internetmu.",
+                    e
+                )
+            )
+        } finally {
+            connection?.disconnect()
+        }
+    }
+
+    private fun openFollowingHttpsRedirects(
+        initialUrl: String,
+        userAgent: String
+    ): HttpURLConnection {
+        var currentUrl = initialUrl
+        for (hop in 0..MAX_REDIRECTS) {
+            val conn = (URL(currentUrl).openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                instanceFollowRedirects = false
+                connectTimeout = CONNECT_TIMEOUT_MS
+                readTimeout = READ_TIMEOUT_MS
+                setRequestProperty("Accept", "application/vnd.android.package-archive, application/octet-stream, */*")
+                setRequestProperty("User-Agent", userAgent)
+            }
+
+            val code = conn.responseCode
+            if (code == HttpURLConnection.HTTP_MOVED_PERM ||
+                code == HttpURLConnection.HTTP_MOVED_TEMP ||
+                code == HttpURLConnection.HTTP_SEE_OTHER ||
+                code == 307 ||
+                code == 308
+            ) {
+                val location = conn.getHeaderField("Location")?.trim().orEmpty()
+                conn.disconnect()
+                if (location.isEmpty()) {
+                    throw IllegalStateException("Redirect unduhan APK tidak memiliki lokasi tujuan.")
+                }
+                val resolvedUrl = URI(currentUrl).resolve(location).toString()
+                if (!isTrustedApkDownloadRedirectUrl(resolvedUrl)) {
+                    throw IllegalStateException("Redirect unduhan APK mengarah ke URL tidak tepercaya.")
+                }
+                currentUrl = resolvedUrl
+            } else {
+                return conn
+            }
+        }
+        throw IllegalStateException("Terlalu banyak pengalihan (redirect) saat mengunduh APK.")
     }
 
     internal data class ReleaseAsset(
@@ -132,7 +314,7 @@ object UpdateChecker {
         rawTag: String,
         rawBody: String,
         assets: List<ReleaseAsset>,
-        htmlUrl: String,
+        @Suppress("UNUSED_PARAMETER") htmlUrl: String = "",
         currentVersion: String
     ): UpdateCheckResult {
         val trimmedTag = rawTag.trim()
@@ -157,9 +339,8 @@ object UpdateChecker {
                 url.endsWith(".apk", ignoreCase = true)
             isApk && isTrustedGitHubUrl(url)
         }?.downloadUrl?.trim()
-            ?: htmlUrl.trim().takeIf { isTrustedGitHubUrl(it) }
             ?: return UpdateCheckResult.Error(
-                "Versi $latestVersion tersedia, tetapi tautan file APK belum dilampirkan di rilis GitHub."
+                "Versi $latestVersion tersedia, tetapi file APK (.apk) belum dilampirkan di rilis GitHub."
             )
 
         return UpdateCheckResult.UpdateAvailable(
@@ -207,6 +388,21 @@ object UpdateChecker {
                     host.endsWith(".github.com") ||
                     host == "githubusercontent.com" ||
                     host.endsWith(".githubusercontent.com")
+                )
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    internal fun isTrustedApkDownloadRedirectUrl(rawUrl: String): Boolean {
+        if (isTrustedGitHubUrl(rawUrl)) return true
+        return try {
+            val uri = URI(rawUrl)
+            val scheme = uri.scheme?.lowercase() ?: return false
+            val host = uri.host?.lowercase() ?: return false
+            scheme == "https" && (
+                host == "s3.amazonaws.com" ||
+                    host.endsWith(".s3.amazonaws.com")
                 )
         } catch (_: Exception) {
             false

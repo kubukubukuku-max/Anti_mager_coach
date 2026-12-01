@@ -41,25 +41,28 @@ jobs:
             exit 1
           fi
           echo "$KEYSTORE_BASE64" | tr -d '\n\r ' | base64 --decode > app/release.jks
-          if [ ! -s app/release.jks ]; then
-            echo "Gagal mendekode app/release.jks dari KEYSTORE_BASE64."
-            exit 1
-          fi
+          test -s app/release.jks || { echo "Gagal mendekode app/release.jks dari KEYSTORE_BASE64 (file 0 byte)."; exit 1; }
+          keytool -list -keystore app/release.jks -storepass "$KEYSTORE_PASSWORD" -alias "$KEY_ALIAS" >/dev/null
 
       - name: Build Signed Release APK
         env:
           KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
           KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+          REAL_KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
+          test -s app/release.jks || { echo "app/release.jks tidak ditemukan atau 0 byte."; exit 1; }
+
           if [ "$KEY_ALIAS" = "upload" ]; then
             export KEYSTORE_PATH="$GITHUB_WORKSPACE/app/release.jks"
             export STORE_PASSWORD="$KEYSTORE_PASSWORD"
           else
             rm -f /tmp/ci-upload.jks
+            export STORE_PASSWORD="CiTempPassword123!"
+            export KEY_PASSWORD="CiTempPassword123!"
             keytool -genkeypair -noprompt \
               -keystore /tmp/ci-upload.jks \
-              -storepass "$KEYSTORE_PASSWORD" \
+              -storepass "$STORE_PASSWORD" \
               -alias upload \
               -keypass "$KEY_PASSWORD" \
               -keyalg RSA \
@@ -67,7 +70,6 @@ jobs:
               -validity 365 \
               -dname "CN=CI Temp,O=Android,C=US"
             export KEYSTORE_PATH="/tmp/ci-upload.jks"
-            export STORE_PASSWORD="$KEYSTORE_PASSWORD"
           fi
 
           if [ -f ./gradlew ]; then
@@ -78,26 +80,31 @@ jobs:
           fi
 
           APK_PATH="app/build/outputs/apk/release/app-release.apk"
+          test -s "$APK_PATH" || { echo "APK release tidak ditemukan atau 0 byte: $APK_PATH"; exit 1; }
+
           BUILD_TOOLS_DIR=$(ls -d "${ANDROID_HOME:-$ANDROID_SDK_ROOT}/build-tools/"* | sort -V | tail -n 1)
           if [ -z "$BUILD_TOOLS_DIR" ] || [ ! -x "$BUILD_TOOLS_DIR/apksigner" ]; then
             echo "apksigner tidak ditemukan di Android SDK build-tools."
             exit 1
           fi
 
-          if [ "$KEY_ALIAS" != "upload" ]; then
-            zip -d "$APK_PATH" 'META-INF/*.SF' 'META-INF/*.RSA' 'META-INF/*.DSA' 'META-INF/*.EC' >/dev/null 2>&1 || true
-            "$BUILD_TOOLS_DIR/zipalign" -f -p 4 "$APK_PATH" "${APK_PATH}.aligned"
-            "$BUILD_TOOLS_DIR/apksigner" sign \
-              --ks app/release.jks \
-              --ks-key-alias "$KEY_ALIAS" \
-              --ks-pass env:KEYSTORE_PASSWORD \
-              --key-pass env:KEY_PASSWORD \
-              --out "$APK_PATH" \
-              "${APK_PATH}.aligned"
-            rm -f "${APK_PATH}.aligned" /tmp/ci-upload.jks
-          fi
+          "$BUILD_TOOLS_DIR/apksigner" sign \
+            --v1-signing-enabled true \
+            --v2-signing-enabled true \
+            --v3-signing-enabled true \
+            --ks app/release.jks \
+            --ks-key-alias "$KEY_ALIAS" \
+            --ks-pass env:KEYSTORE_PASSWORD \
+            --key-pass env:REAL_KEY_PASSWORD \
+            --out "${APK_PATH}.signed" \
+            "$APK_PATH"
+          mv "${APK_PATH}.signed" "$APK_PATH"
+          rm -f /tmp/ci-upload.jks
 
-          "$BUILD_TOOLS_DIR/apksigner" verify --verbose "$APK_PATH"
+          "$BUILD_TOOLS_DIR/apksigner" verify --verbose --print-certs "$APK_PATH"
+          JARSIGNER_OUT=$(jarsigner -verify "$APK_PATH")
+          echo "$JARSIGNER_OUT"
+          echo "$JARSIGNER_OUT" | grep -q "jar verified."
 
       - name: Clean up keystore files
         if: always()

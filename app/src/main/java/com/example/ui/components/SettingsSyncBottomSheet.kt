@@ -473,6 +473,9 @@ fun SettingsSyncBottomSheet(
         }
     }
 
+    // In-App Auto-Updater Dialog (rendered inside ModalBottomSheet window so it stays above the sheet)
+    InAppUpdateDialogHost(onShowMessage = onShowMessage)
+
     if (showClearConfirmDialog) {
         AlertDialog(
             onDismissRequest = { showClearConfirmDialog = false },

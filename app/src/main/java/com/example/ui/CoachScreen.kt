@@ -67,6 +67,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.AppUpdateManager
 import com.example.NotificationHelper
 import com.example.R
 import com.example.data.ExerciseGuide
@@ -82,6 +83,7 @@ import com.example.ui.components.EmptyHistoryCard
 import com.example.ui.components.ExerciseGuideDialog
 import com.example.ui.components.ExpandableWeeklyPlanCard
 import com.example.ui.components.HistorySessionCard
+import com.example.ui.components.InAppUpdateDialogHost
 import com.example.ui.components.LogWorkoutSheet
 import com.example.ui.components.PostWorkoutRpeDialog
 import com.example.ui.components.ReadinessStatusBanner
@@ -136,11 +138,21 @@ fun CoachScreen(
         )
     }
 
-    // Auto-sync Google Health Connect on ON_RESUME (throttled 5 minutes inside ViewModel)
+    // Auto-check GitHub Releases once on app launch (silent unless newer APK release exists)
+    LaunchedEffect(Unit) {
+        AppUpdateManager.checkForUpdateOnAppStart(context)
+    }
+
+    // Auto-sync Google Health Connect & resume in-app APK installation after granting unknown-sources permission
     DisposableEffect(lifecycleOwner, viewModel) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
                 viewModel.triggerAutoHealthConnectSyncOnResume()
+                AppUpdateManager.onAppResumed(context) { msg ->
+                    coroutineScope.launch {
+                        snackbarHostState.showSnackbar(msg, duration = SnackbarDuration.Short)
+                    }
+                }
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -669,6 +681,17 @@ fun CoachScreen(
         onRetry = { viewModel.requestWeeklyAiReview() },
         onOpenSettings = { showSettingsSheet = true }
     )
+
+    // In-App Auto-Updater Dialog when Settings bottom sheet is closed
+    if (!showSettingsSheet) {
+        InAppUpdateDialogHost(
+            onShowMessage = { msg ->
+                coroutineScope.launch {
+                    snackbarHostState.showSnackbar(msg, duration = SnackbarDuration.Short)
+                }
+            }
+        )
+    }
 
     // Full-Screen Live Workout Timer overlay
         uiState.activeWorkout?.let { activeSession ->

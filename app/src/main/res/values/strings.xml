@@ -162,8 +162,18 @@
     <string name="update_status_up_to_date">Aplikasi sudah versi terbaru!</string>
     <string name="update_dialog_title">Pembaruan v%1$s Tersedia</string>
     <string name="update_dialog_notes_header">Catatan Pembaruan</string>
-    <string name="action_download_update">Download &amp; Update</string>
+    <string name="action_download_update">Update Sekarang</string>
     <string name="action_later">Nanti</string>
+    <string name="update_downloading_title">Mengunduh Pembaruan v%1$s</string>
+    <string name="update_downloading_percent">Mengunduh APK… %1$d%%</string>
+    <string name="update_downloading_indeterminate">Mengunduh APK pembaruan…</string>
+    <string name="update_permission_title">Izin Pemasangan Diperlukan</string>
+    <string name="update_permission_body">File APK v%1$s sudah selesai diunduh. Aktifkan izin \"Izinkan dari sumber ini\" di Pengaturan Android, lalu kembali ke aplikasi untuk memasang pembaruan.</string>
+    <string name="action_open_install_permission">Buka Pengaturan Izin</string>
+    <string name="action_install_now">Pasang Sekarang</string>
+    <string name="update_ready_title">Siap Memasang v%1$s</string>
+    <string name="update_ready_body">File APK sudah siap dipasang. Ketuk \"Pasang Sekarang\" jika jendela pemasangan sistem belum muncul.</string>
+    <string name="update_error_title">Gagal Memperbarui</string>
 
     <!-- Multi-Provider AI Coach (Groq & Gemini) -->
     <string name="settings_gemini_title">AI Coach (Groq / Gemini)</string>
