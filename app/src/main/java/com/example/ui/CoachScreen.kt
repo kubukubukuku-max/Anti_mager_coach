@@ -74,20 +74,25 @@ import com.example.data.ExerciseGuides
 import com.example.domain.DateTimeHelper
 import com.example.domain.GreetingPeriod
 import com.example.health.HealthSyncScheduler
+import com.example.model.ModeWorkoutProgram
 import com.example.model.TodayStatus
 import com.example.model.WorkoutSession
 import com.example.ui.components.ActiveWorkoutScreen
 import com.example.ui.components.EmptyHistoryCard
 import com.example.ui.components.ExerciseGuideDialog
+import com.example.ui.components.ExpandableWeeklyPlanCard
 import com.example.ui.components.HistorySessionCard
 import com.example.ui.components.LogWorkoutSheet
+import com.example.ui.components.PostWorkoutRpeDialog
+import com.example.ui.components.ReadinessStatusBanner
 import com.example.ui.components.SettingsSyncBottomSheet
-import com.example.ui.components.SuggestionCard
+import com.example.ui.components.StructuredWorkoutProgramCard
 import com.example.ui.components.WeeklyAiReviewDialog
 import com.example.ui.components.WeeklyRhythmCard
 import com.example.ui.components.toIcon
 import com.example.ui.theme.AntiMagerTheme
 import kotlinx.coroutines.launch
+import java.util.Calendar
 
 @Composable
 fun CoachScreen(
@@ -170,6 +175,19 @@ fun CoachScreen(
     var showSettingsSheet by remember { mutableStateOf(false) }
     var pendingDeleteSession by remember { mutableStateOf<WorkoutSession?>(null) }
     var activeSuggestionGuide by remember { mutableStateOf<ExerciseGuide?>(null) }
+    var pendingRpeEvaluationProgram by remember { mutableStateOf<ModeWorkoutProgram?>(null) }
+
+    val todayDayName = remember {
+        when (Calendar.getInstance().get(Calendar.DAY_OF_WEEK)) {
+            Calendar.MONDAY -> "Senin"
+            Calendar.TUESDAY -> "Selasa"
+            Calendar.WEDNESDAY -> "Rabu"
+            Calendar.THURSDAY -> "Kamis"
+            Calendar.FRIDAY -> "Jumat"
+            Calendar.SATURDAY -> "Sabtu"
+            else -> "Minggu"
+        }
+    }
 
     LaunchedEffect(uiState.snackbarMessage) {
         val message = uiState.snackbarMessage
@@ -318,7 +336,17 @@ fun CoachScreen(
                     }
                 }
 
-                // 2. Today Status Chips (Lagi Fit, Agak Capek, Waktu Mepet)
+                // 2. Badge Status Kesiapan Hari Ini (Single unified decision across all 3 modes)
+                item(key = "readiness_status_banner") {
+                    ReadinessStatusBanner(
+                        plan = uiState.dailyCoachPlan,
+                        hasAiApiKey = uiState.hasAiApiKey,
+                        isLoadingAi = uiState.isLoadingAiSuggestions,
+                        onRefreshAi = { viewModel.refreshAiSuggestions(explicitTrigger = true) }
+                    )
+                }
+
+                // 3. Today Status Chips (Senggang & Fit, Agak Capek, Waktu Mepet — instant cached switch)
                 item(key = "today_status_chips") {
                     TodayStatusSection(
                         selectedStatus = uiState.todayStatus,
@@ -342,172 +370,33 @@ fun CoachScreen(
                     )
                 }
 
-                // 5. Daily Suggestions Section Header + Contextual Insight Badge + Refresh AI + 2 Suggestion Cards
-                item(key = "suggestions_header") {
-                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                            Text(
-                                text = stringResource(R.string.section_daily_suggestions),
-                                style = MaterialTheme.typography.headlineSmall,
-                                color = MaterialTheme.colorScheme.onBackground
-                            )
-                            Text(
-                                text = uiState.recommendation.contextSummary,
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-
-                        if (uiState.recommendation.insightBadge.isNotBlank() || uiState.hasAiApiKey) {
-                            val isHighlightWarm = uiState.recommendation.insights.isLowerBodyFatigued ||
-                                uiState.recommendation.insights.readyForProgression ||
-                                uiState.todayStatus == TodayStatus.TIRED
-                            val badgeBg = if (isHighlightWarm) {
-                                extendedColors.lightContainer
-                            } else {
-                                extendedColors.idealContainer
-                            }
-                            val badgeBorder = if (isHighlightWarm) {
-                                extendedColors.lightBorder
-                            } else {
-                                extendedColors.idealBorder
-                            }
-                            val badgeTextColor = if (isHighlightWarm) {
-                                extendedColors.lightAccent
-                            } else {
-                                extendedColors.idealAccent
-                            }
-
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                if (uiState.recommendation.insightBadge.isNotBlank()) {
-                                    Surface(
-                                        shape = RoundedCornerShape(12.dp),
-                                        color = badgeBg,
-                                        border = BorderStroke(1.dp, badgeBorder),
-                                        modifier = Modifier
-                                            .weight(1f)
-                                            .testTag("coaching_insight_badge")
-                                    ) {
-                                        Text(
-                                            text = uiState.recommendation.insightBadge,
-                                            style = MaterialTheme.typography.labelMedium,
-                                            color = badgeTextColor,
-                                            maxLines = 2,
-                                            overflow = TextOverflow.Ellipsis,
-                                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)
-                                        )
-                                    }
-                                } else {
-                                    Spacer(modifier = Modifier.weight(1f))
-                                }
-
-                                if (uiState.hasAiApiKey) {
-                                    Surface(
-                                        shape = RoundedCornerShape(12.dp),
-                                        color = MaterialTheme.colorScheme.surface,
-                                        border = BorderStroke(1.dp, extendedColors.idealBorder),
-                                        modifier = Modifier
-                                            .heightIn(min = 48.dp)
-                                            .clip(RoundedCornerShape(12.dp))
-                                            .clickable(enabled = !uiState.isLoadingAiSuggestions) {
-                                                viewModel.refreshAiSuggestions(explicitTrigger = true)
-                                            }
-                                            .testTag("refresh_ai_suggestions_button")
-                                    ) {
-                                        Row(
-                                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.spacedBy(6.dp)
-                                        ) {
-                                            if (uiState.isLoadingAiSuggestions) {
-                                                CircularProgressIndicator(
-                                                    modifier = Modifier.size(15.dp),
-                                                    strokeWidth = 2.dp,
-                                                    color = extendedColors.idealAccent
-                                                )
-                                            }
-                                            Text(
-                                                text = stringResource(R.string.action_refresh_ai),
-                                                style = MaterialTheme.typography.labelMedium,
-                                                color = extendedColors.idealAccent
-                                            )
-                                        }
-                                    }
-                                }
-                            }
-                        }
-
-                        if (uiState.isLoadingAiSuggestions) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                modifier = Modifier
-                                    .padding(horizontal = 2.dp)
-                                    .testTag("ai_suggestions_loading_indicator")
-                            ) {
-                                CircularProgressIndicator(
-                                    modifier = Modifier.size(14.dp),
-                                    strokeWidth = 2.dp,
-                                    color = extendedColors.idealAccent
+                // 5. Structured Workout Program for Active Mode + 7-Day Expandable Weekly Plan
+                item(key = "structured_program_card") {
+                    val activeProgram = uiState.dailyCoachPlan.programFor(uiState.todayStatus)
+                    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                        StructuredWorkoutProgramCard(
+                            program = activeProgram,
+                            readinessStatus = uiState.dailyCoachPlan.readinessStatus,
+                            todayStatus = uiState.todayStatus,
+                            onStartWorkoutClick = {
+                                viewModel.startWorkoutFromProgram(
+                                    program = activeProgram,
+                                    modeUsed = uiState.todayStatus
                                 )
-                                Text(
-                                    text = stringResource(R.string.ai_loading_suggestions),
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
+                            },
+                            onFinishAndEvaluateClick = {
+                                pendingRpeEvaluationProgram = activeProgram
+                            },
+                            onExerciseGuideClick = { name ->
+                                activeSuggestionGuide = ExerciseGuides.findByName(name)
                             }
-                        }
+                        )
+
+                        ExpandableWeeklyPlanCard(
+                            weeklyPlan = uiState.dailyCoachPlan.rencanaMingguan,
+                            todayDayName = todayDayName
+                        )
                     }
-                }
-
-                item(key = "ideal_suggestion") {
-                    SuggestionCard(
-                        option = uiState.recommendation.idealOption,
-                        isIdeal = true,
-                        isAiGenerated = uiState.recommendation.isAiGenerated,
-                        onStartWorkoutClick = {
-                            viewModel.startWorkoutFromSuggestion(
-                                option = uiState.recommendation.idealOption,
-                                isIdeal = true
-                            )
-                        },
-                        onCompleteClick = {
-                            viewModel.completeSuggestion(
-                                option = uiState.recommendation.idealOption,
-                                isIdeal = true
-                            )
-                        },
-                        onExerciseGuideClick = { name ->
-                            activeSuggestionGuide = ExerciseGuides.findByName(name)
-                        }
-                    )
-                }
-
-                item(key = "light_suggestion") {
-                    SuggestionCard(
-                        option = uiState.recommendation.lightOption,
-                        isIdeal = false,
-                        isAiGenerated = uiState.recommendation.isAiGenerated,
-                        onStartWorkoutClick = {
-                            viewModel.startWorkoutFromSuggestion(
-                                option = uiState.recommendation.lightOption,
-                                isIdeal = false
-                            )
-                        },
-                        onCompleteClick = {
-                            viewModel.completeSuggestion(
-                                option = uiState.recommendation.lightOption,
-                                isIdeal = false
-                            )
-                        },
-                        onExerciseGuideClick = { name ->
-                            activeSuggestionGuide = ExerciseGuides.findByName(name)
-                        }
-                    )
                 }
 
                 // 6. Recent History (up to 5 items or warm empty state)
@@ -663,6 +552,23 @@ fun CoachScreen(
         )
     }
 
+    // 1-Click Post-Workout RPE Evaluation Dialog
+    pendingRpeEvaluationProgram?.let { evalProgram ->
+        PostWorkoutRpeDialog(
+            program = evalProgram,
+            onDismiss = { pendingRpeEvaluationProgram = null },
+            onSubmit = { rating, notes ->
+                viewModel.submitPostWorkoutEvaluation(
+                    program = evalProgram,
+                    modeUsed = uiState.todayStatus,
+                    rating = rating,
+                    notes = notes
+                )
+                pendingRpeEvaluationProgram = null
+            }
+        )
+    }
+
     // Settings / Sync Modal Bottom Sheet
     if (showSettingsSheet) {
         val hcAvailability = remember(showSettingsSheet) {
@@ -682,6 +588,8 @@ fun CoachScreen(
             aiProvider = uiState.aiProvider,
             aiApiKey = uiState.activeAiApiKey,
             groqModelName = uiState.groqModelName,
+            athleteProfile = uiState.athleteProfile,
+            onSaveAthleteProfile = { profile -> viewModel.saveAthleteProfile(profile) },
             onSelectAiProvider = { provider -> viewModel.selectAiProvider(provider) },
             onSaveAiApiKey = { provider, key, groqModel ->
                 viewModel.saveAiApiKey(provider, key, groqModel)

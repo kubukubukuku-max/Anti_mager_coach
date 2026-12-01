@@ -2,8 +2,13 @@ package com.example
 
 import com.example.domain.CoachHistoryAggregator
 import com.example.domain.CoachingEngine
+import com.example.domain.DailyPlanEnforcer
+import com.example.domain.DateTimeHelper
+import com.example.model.AthleteProfile
+import com.example.model.DailyCoachPlan
 import com.example.model.DailyRecommendation
 import com.example.model.TodayStatus
+import com.example.model.WorkoutEvaluation
 import com.example.model.WorkoutSession
 import com.squareup.moshi.Moshi
 import com.squareup.moshi.Types
@@ -37,11 +42,19 @@ enum class AiProvider(
     }
 }
 
+sealed class UnifiedDailyPlanResult {
+    data class Success(val plan: DailyCoachPlan) : UnifiedDailyPlanResult()
+    data class FallbackToLocal(
+        val friendlyMessage: String,
+        val isOverloaded: Boolean = false
+    ) : UnifiedDailyPlanResult()
+}
+
 /**
  * Layanan Multi-Provider AI untuk Anti-Mager Coach:
  * - Groq (Default): POST langsung ke https://api.groq.com/openai/v1/chat/completions
  *   dengan model default "openai/gpt-oss-20b" (dapat diubah di Pengaturan HP),
- *   cadangan pertama "openai/gpt-oss-120b", max_tokens = 2048 tanpa response_format,
+ *   cadangan pertama "openai/gpt-oss-120b", max_tokens = 4096 tanpa response_format,
  *   parser reasoning (<think>...</think> + fence + substring { ... }), dan fallback aman ke /models
  *   hanya jika kedua model utama gagal akibat error model (404/400).
  * - Auto-routing: API Key yang diawali "gsk_" wajib diarahkan ke endpoint Groq.
@@ -53,7 +66,7 @@ object AiCoachService {
     const val GROQ_MODELS_ENDPOINT = "https://api.groq.com/openai/v1/models"
     const val GROQ_MODEL_NAME = "openai/gpt-oss-20b"
     const val GROQ_FALLBACK_MODEL_NAME = "openai/gpt-oss-120b"
-    const val GROQ_MAX_TOKENS = 2048
+    const val GROQ_MAX_TOKENS = 4096
 
     val GROQ_PRESET_MODELS: List<String> = listOf(
         GROQ_MODEL_NAME,
@@ -383,13 +396,58 @@ object AiCoachService {
         }
     }
 
+    /**
+     * Memanggil AI 1 kali secara terpusat untuk menghasilkan keputusan kesiapan hari ini
+     * (`WAJIB_ISTIRAHAT`, `PEMULIHAN_AKTIF`, atau `SIAP_LATIHAN`), program terstruktur untuk
+     * SEMUA 3 mode (`senggang`, `waktuMepet`, `agakCapek`), serta `rencanaMingguan` 7 hari.
+     */
+    suspend fun generateUnifiedDailyPlanDetailed(
+        provider: AiProvider = AiProvider.GROQ,
+        apiKey: String,
+        sessions: List<WorkoutSession>,
+        athleteProfile: AthleteProfile = AthleteProfile(),
+        recentEvaluations: List<WorkoutEvaluation> = emptyList(),
+        nowMillis: Long = System.currentTimeMillis(),
+        groqModel: String = GROQ_MODEL_NAME,
+        onGroqModelAutoUpdated: (String) -> Unit = {}
+    ): UnifiedDailyPlanResult {
+        val cleanKey = apiKey.trim()
+        val effectiveProvider = resolveEffectiveProvider(provider, cleanKey)
+        if (cleanKey.isEmpty()) {
+            return UnifiedDailyPlanResult.FallbackToLocal(
+                friendlyMessage = "Isi API Key ${effectiveProvider.displayName} di Pengaturan terlebih dahulu."
+            )
+        }
+
+        return when (effectiveProvider) {
+            AiProvider.GEMINI -> GeminiCoachService.generateUnifiedDailyPlanDetailed(
+                apiKey = cleanKey,
+                sessions = sessions,
+                athleteProfile = athleteProfile,
+                recentEvaluations = recentEvaluations,
+                nowMillis = nowMillis
+            )
+            AiProvider.GROQ -> generateGroqUnifiedDailyPlan(
+                apiKey = cleanKey,
+                sessions = sessions,
+                athleteProfile = athleteProfile,
+                recentEvaluations = recentEvaluations,
+                nowMillis = nowMillis,
+                groqModel = groqModel,
+                onGroqModelAutoUpdated = onGroqModelAutoUpdated
+            )
+        }
+    }
+
     suspend fun generateWeeklyReview(
         provider: AiProvider = AiProvider.GROQ,
         apiKey: String,
         sessions: List<WorkoutSession>,
         nowMillis: Long = System.currentTimeMillis(),
         groqModel: String = GROQ_MODEL_NAME,
-        onGroqModelAutoUpdated: (String) -> Unit = {}
+        onGroqModelAutoUpdated: (String) -> Unit = {},
+        athleteProfile: AthleteProfile = AthleteProfile(),
+        recentEvaluations: List<WorkoutEvaluation> = emptyList()
     ): WeeklyReviewResult {
         val cleanKey = apiKey.trim()
         val effectiveProvider = resolveEffectiveProvider(provider, cleanKey)
@@ -403,14 +461,18 @@ object AiCoachService {
             AiProvider.GEMINI -> GeminiCoachService.generateWeeklyReview(
                 apiKey = cleanKey,
                 sessions = sessions,
-                nowMillis = nowMillis
+                nowMillis = nowMillis,
+                athleteProfile = athleteProfile,
+                recentEvaluations = recentEvaluations
             )
             AiProvider.GROQ -> generateGroqWeeklyReview(
                 apiKey = cleanKey,
                 sessions = sessions,
                 nowMillis = nowMillis,
                 groqModel = groqModel,
-                onGroqModelAutoUpdated = onGroqModelAutoUpdated
+                onGroqModelAutoUpdated = onGroqModelAutoUpdated,
+                athleteProfile = athleteProfile,
+                recentEvaluations = recentEvaluations
             )
         }
     }
@@ -450,18 +512,137 @@ object AiCoachService {
         """.trimIndent()
     }
 
-    internal fun buildWeeklyUserPrompt(
+    internal fun buildUnifiedDailySystemPrompt(): String = """
+        Kamu adalah "Anti-Mager Coach", Personal Fitness Coach profesional yang ramah, hangat, suportif, dan menyusun program latihan terstruktur yang aman dan anti-kontradiksi dalam Bahasa Indonesia natural.
+
+        ATURAN HIERARKI 3 MODE ANTI-KONTRADIKSI (WAJIB DIPATUHI 100%):
+        1. Tentukan SATU status kesiapan hari ini ("readinessStatus") dari riwayat latihan & evaluasi RPE user:
+           - "WAJIB_ISTIRAHAT": jika ada keluhan nyeri terbaru, latihan berat berturut-turut >= 5 hari tanpa jeda, atau sudah ada sesi sangat berat hari ini.
+           - "PEMULIHAN_AKTIF": jika aktif 4 hari beruntun, sesi 48 jam terakhir RPE >= 8, atau evaluasi terakhir "Berat Banget".
+           - "SIAP_LATIHAN": jika tubuh bugar dan siap berlatih terstruktur.
+        2. JIKA "readinessStatus" = "WAJIB_ISTIRAHAT", TIDAK BOLEH ada satu pun mode yang menyarankan beban/kardio berat:
+           - "senggang": istirahat total atau peregangan lembut 10-15 menit (sportType: "REST").
+           - "waktuMepet": peregangan leher/bahu/punggung 3-5 menit (sportType: "REST").
+           - "agakCapek": fokus tidur, hidrasi, dan napas relaksasi (estimasiMenit: 0, sportType: "REST").
+        3. JIKA "readinessStatus" = "PEMULIHAN_AKTIF", SEMUA 3 mode HANYA boleh menyarankan jalan santai, mobilitas ringan, atau peregangan (sportType: "WALKING" atau "REST") sesuai skala waktu & energi.
+        4. JIKA "readinessStatus" = "SIAP_LATIHAN", terapkan skala intensitas & durasi yang logis:
+           - "senggang": sesi penuh 30-45 menit dengan program terstruktur lengkap.
+           - "waktuMepet": versi padat 10-15 menit dengan FOKUS OTOT SAMA seperti mode senggang.
+           - "agakCapek": versi volume ringan / low-impact 10-15 menit agar tetap konsisten tanpa kelelahan.
+        5. WAJIB patuhi Profil Atlet (Target Utama, Level Kebugaran, Target Frekuensi, HANYA gunakan Alat yang Tersedia, dan lindungi Catatan Kondisi Tubuh / Keluhan).
+        6. WAJIB gunakan 5 Evaluasi RPE Terakhir untuk mengatur progressive overload (jika "Terlalu Ringan"), pertahankan ritme (jika "Pas"), turunkan beban (jika "Berat Banget"), atau istirahat/hindari area nyeri (jika "Ada Nyeri").
+        7. Balas HANYA satu objek JSON valid tanpa teks pengantar atau markdown.
+    """.trimIndent()
+
+    internal fun buildUnifiedDailyUserPrompt(
         sessions: List<WorkoutSession>,
+        athleteProfile: AthleteProfile = AthleteProfile(),
+        recentEvaluations: List<WorkoutEvaluation> = emptyList(),
         nowMillis: Long = System.currentTimeMillis()
     ): String {
         val fullHistoryContext = CoachHistoryAggregator.buildPromptContext(
             sessions = sessions,
             nowMillis = nowMillis
         )
-        val rhythm = CoachingEngine.computeWeeklyRhythm(sessions, nowMillis)
+        val profileSection = athleteProfile.toPromptSummary()
+        val evalSection = DailyPlanEnforcer.buildEvaluationsPromptSection(
+            recentEvaluations = recentEvaluations,
+            nowMillis = nowMillis
+        )
+        val todayDate = DateTimeHelper.toLocalDateKey(nowMillis)
         return """
+            Tanggal hari ini: $todayDate
+
+            === PROFIL ATLET ===
+            $profileSection
+
+            $evalSection
+
+            $fullHistoryContext
+
+            TUGASMU:
+            Buat SATU keputusan kesiapan hari ini beserta program terstruktur siap eksekusi untuk 3 mode sekaligus ("senggang", "waktuMepet", "agakCapek") dan "rencanaMingguan" 7 hari (Senin sampai Minggu) agar latihan hari ini tersambung dengan kemarin & besok.
+
+            ATURAN FORMAT KETAT:
+            - "readinessStatus" WAJIB salah satu: "WAJIB_ISTIRAHAT", "PEMULIHAN_AKTIF", atau "SIAP_LATIHAN".
+            - "sportType" di setiap mode WAJIB salah satu: "RUNNING", "BADMINTON", "WALKING", "DUMBBELL", "REST".
+            - Setiap mode wajib berisi "daftarGerakan" (3-5 gerakan terstruktur, tiap gerakan punya "namaGerakan", "set", "repetisiAtauDurasi", "istirahatDetik", "tipsTeknik" 1 kalimat singkat sesuai alat & kondisi tubuh user).
+            - "rencanaMingguan" wajib berisi 7 item berurutan: Senin, Selasa, Rabu, Kamis, Jumat, Sabtu, Minggu.
+
+            Balas HANYA dalam JSON valid sesuai skema persis berikut:
+            {
+              "readinessStatus": "SIAP_LATIHAN",
+              "readinessReason": "Alasan singkat berdasarkan riwayat & beban latihan terbaru.",
+              "senggang": {
+                "judulSesi": "...",
+                "fokusOtot": "Upper Body Push / Lower Body & Core / dll",
+                "sportType": "DUMBBELL",
+                "estimasiMenit": 35,
+                "pemanasanSingkat": "...",
+                "catatanSingkat": "...",
+                "daftarGerakan": [
+                  { "namaGerakan": "...", "set": "3 set", "repetisiAtauDurasi": "10-12 rep", "istirahatDetik": "60 detik", "tipsTeknik": "..." }
+                ]
+              },
+              "waktuMepet": {
+                "judulSesi": "...",
+                "fokusOtot": "...",
+                "sportType": "DUMBBELL",
+                "estimasiMenit": 12,
+                "pemanasanSingkat": "...",
+                "catatanSingkat": "...",
+                "daftarGerakan": [
+                  { "namaGerakan": "...", "set": "2 set", "repetisiAtauDurasi": "10 rep", "istirahatDetik": "40 detik", "tipsTeknik": "..." }
+                ]
+              },
+              "agakCapek": {
+                "judulSesi": "...",
+                "fokusOtot": "...",
+                "sportType": "WALKING",
+                "estimasiMenit": 12,
+                "pemanasanSingkat": "...",
+                "catatanSingkat": "...",
+                "daftarGerakan": [
+                  { "namaGerakan": "...", "set": "2 set", "repetisiAtauDurasi": "10 rep", "istirahatDetik": "45 detik", "tipsTeknik": "..." }
+                ]
+              },
+              "rencanaMingguan": [
+                { "hari": "Senin", "fokus": "...", "catatan": "..." },
+                { "hari": "Selasa", "fokus": "...", "catatan": "..." },
+                { "hari": "Rabu", "fokus": "...", "catatan": "..." },
+                { "hari": "Kamis", "fokus": "...", "catatan": "..." },
+                { "hari": "Jumat", "fokus": "...", "catatan": "..." },
+                { "hari": "Sabtu", "fokus": "...", "catatan": "..." },
+                { "hari": "Minggu", "fokus": "...", "catatan": "..." }
+              ]
+            }
+        """.trimIndent()
+    }
+
+    internal fun buildWeeklyUserPrompt(
+        sessions: List<WorkoutSession>,
+        nowMillis: Long = System.currentTimeMillis(),
+        athleteProfile: AthleteProfile = AthleteProfile(),
+        recentEvaluations: List<WorkoutEvaluation> = emptyList()
+    ): String {
+        val fullHistoryContext = CoachHistoryAggregator.buildPromptContext(
+            sessions = sessions,
+            nowMillis = nowMillis
+        )
+        val rhythm = CoachingEngine.computeWeeklyRhythm(sessions, nowMillis)
+        val profileSection = athleteProfile.toPromptSummary()
+        val evalSection = DailyPlanEnforcer.buildEvaluationsPromptSection(
+            recentEvaluations = recentEvaluations,
+            nowMillis = nowMillis
+        )
+        return """
+            === PROFIL ATLET ===
+            $profileSection
+
+            $evalSection
+
             Statistik 7 hari terakhir user:
-            - Hari aktif: ${rhythm.activeDaysCount}/7 hari (${rhythm.consistencyPercent}%)
+            - Hari aktif: ${rhythm.activeDaysCount}/7 hari (${rhythm.consistencyPercent}%) vs target ${athleteProfile.normalized().weeklyFrequencyDays} hari/minggu
             - Total durasi aktif: ${rhythm.totalActiveMinutes} menit
             - Jumlah sesi kekuatan/beban: ${rhythm.strengthSessionCount}
             - Jumlah sesi kardio: ${rhythm.cardioSessionCount}
@@ -469,9 +650,9 @@ object AiCoachService {
             $fullHistoryContext
 
             Sebagai Personal Fitness Coach pribadi yang mengikuti perjalanan user sejak hari pertama, buat evaluasi singkat bergaya teman dalam format teks rapi MAKSIMAL 3 poin pendek (tiap poin 1-2 kalimat, masing-masing diawali emoji yang sesuai, tanpa tabel atau markdown rumit):
-            1. Apresiasi minggu ini & progres jangka panjang (WAJIB sebutkan angka nyata, rekor pribadi, streak, atau perbandingan tren bulan ini vs bulan lalu dari data di atas; jika masih 0 sesi, beri semangat ramah untuk mulai pelan).
-            2. Keseimbangan tubuh & pola kebiasaan (komentar santai soal porsi kardio, beban/bodyweight, recovery, serta soroti pola hari paling aktif vs hari rawan mager).
-            3. 1 Fokus latihan bertahap untuk minggu depan (progressive overload bila konsisten atau active recovery / ritme ringan bila sedang lelah atau baru kembali setelah jeda).
+            1. Apresiasi minggu ini & progres jangka panjang (WAJIB sebutkan angka nyata, rekor pribadi, streak, atau perbandingan tren bulan ini vs bulan lalu dikaitkan dengan Target Utama & Frekuensi profil atlet).
+            2. Keseimbangan tubuh, feedback RPE & pola kebiasaan (komentar santai soal kardio, beban/bodyweight, evaluasi rasa latihan terbaru, serta hari paling aktif vs hari rawan mager).
+            3. 1 Fokus latihan bertahap untuk minggu depan sesuai alat yang tersedia dan catatan kondisi tubuh (progressive overload bila konsisten & ringan, atau active recovery bila lelah/ada nyeri).
         """.trimIndent()
     }
 
@@ -688,18 +869,77 @@ object AiCoachService {
         }
     }
 
+    private suspend fun generateGroqUnifiedDailyPlan(
+        apiKey: String,
+        sessions: List<WorkoutSession>,
+        athleteProfile: AthleteProfile,
+        recentEvaluations: List<WorkoutEvaluation>,
+        nowMillis: Long,
+        groqModel: String,
+        onGroqModelAutoUpdated: (String) -> Unit
+    ): UnifiedDailyPlanResult = withContext(Dispatchers.IO) {
+        val systemPrompt = buildUnifiedDailySystemPrompt()
+        val userPrompt = buildUnifiedDailyUserPrompt(
+            sessions = sessions,
+            athleteProfile = athleteProfile,
+            recentEvaluations = recentEvaluations,
+            nowMillis = nowMillis
+        )
+        val dateKey = DateTimeHelper.toLocalDateKey(nowMillis)
+
+        when (
+            val apiCall = callGroqWithFallback(
+                apiKey = apiKey,
+                preferredModel = groqModel,
+                systemPrompt = systemPrompt,
+                userPrompt = userPrompt,
+                expectJson = true,
+                onActiveModelChanged = onGroqModelAutoUpdated
+            )
+        ) {
+            is GeminiCoachService.GeminiHttpResult.Success -> {
+                val parsed = DailyPlanEnforcer.parseUnifiedDailyPlanJson(
+                    rawJson = apiCall.text,
+                    athleteProfile = athleteProfile,
+                    providerLabel = AiProvider.GROQ.badgeLabel,
+                    dateKey = dateKey
+                )
+                if (parsed != null) {
+                    UnifiedDailyPlanResult.Success(parsed)
+                } else {
+                    UnifiedDailyPlanResult.FallbackToLocal(
+                        friendlyMessage = appendSentModelTag(
+                            "Format program terstruktur Groq AI kurang sesuai — menampilkan program lokal.",
+                            apiCall.modelUsed
+                        )
+                    )
+                }
+            }
+            is GeminiCoachService.GeminiHttpResult.Failure -> {
+                UnifiedDailyPlanResult.FallbackToLocal(
+                    friendlyMessage = appendSentModelTag(apiCall.userMessage, sanitizeGroqModel(groqModel)),
+                    isOverloaded = apiCall.isOverloaded
+                )
+            }
+        }
+    }
+
     private suspend fun generateGroqWeeklyReview(
         apiKey: String,
         sessions: List<WorkoutSession>,
         nowMillis: Long,
         groqModel: String,
-        onGroqModelAutoUpdated: (String) -> Unit
+        onGroqModelAutoUpdated: (String) -> Unit,
+        athleteProfile: AthleteProfile = AthleteProfile(),
+        recentEvaluations: List<WorkoutEvaluation> = emptyList()
     ): WeeklyReviewResult = withContext(Dispatchers.IO) {
         val systemPrompt =
-            "Kamu adalah \"Anti-Mager Coach\", Personal Fitness Coach pribadi yang mengenal perjalanan latihan pengguna sejak awal hingga hari ini. Gaya bicaramu hangat, suportif, santai, anti-stres, berbahasa Indonesia natural. Selalu apresiasi progres jangka panjang & rekor, soroti tren bulanan serta pola hari rawan mager, dan beri arahan beban bertahap (progressive overload atau active recovery). Balas rapi maksimal 3 poin pendek dengan emoji."
+            "Kamu adalah \"Anti-Mager Coach\", Personal Fitness Coach pribadi yang mengenal perjalanan latihan pengguna sejak awal hingga hari ini. Gaya bicaramu hangat, suportif, santai, anti-stres, berbahasa Indonesia natural. Selalu apresiasi progres jangka panjang & rekor, soroti tren bulanan serta pola hari rawan mager, perhatikan Profil Atlet dan 5 evaluasi RPE terakhir, dan beri arahan beban bertahap (progressive overload atau active recovery). Balas rapi maksimal 3 poin pendek dengan emoji."
         val userPrompt = buildWeeklyUserPrompt(
             sessions = sessions,
-            nowMillis = nowMillis
+            nowMillis = nowMillis,
+            athleteProfile = athleteProfile,
+            recentEvaluations = recentEvaluations
         )
 
         when (
@@ -882,7 +1122,7 @@ object AiCoachService {
     }
 
     /**
-     * Membangun payload JSON untuk endpoint OpenAI-compatible Groq dengan `max_tokens = 2048`
+     * Membangun payload JSON untuk endpoint OpenAI-compatible Groq dengan `max_tokens = 4096`
      * dan TANPA `response_format` agar kompatibel penuh dengan model reasoning (`openai/gpt-oss-*`).
      */
     internal fun buildGroqRequestJson(

@@ -2,12 +2,15 @@ package com.example
 
 import com.example.domain.CoachHistoryAggregator
 import com.example.domain.CoachingEngine
+import com.example.domain.DailyPlanEnforcer
 import com.example.domain.DateTimeHelper
+import com.example.model.AthleteProfile
 import com.example.model.DailyRecommendation
 import com.example.model.DumbbellItem
 import com.example.model.SportType
 import com.example.model.SuggestionOption
 import com.example.model.TodayStatus
+import com.example.model.WorkoutEvaluation
 import com.example.model.WorkoutSession
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -225,12 +228,80 @@ object GeminiCoachService {
     }
 
     /**
+     * Menghasilkan rencana harian terpusat 3 mode + rencana mingguan 7 hari via Gemini Flash.
+     */
+    suspend fun generateUnifiedDailyPlanDetailed(
+        apiKey: String,
+        sessions: List<WorkoutSession>,
+        athleteProfile: AthleteProfile = AthleteProfile(),
+        recentEvaluations: List<WorkoutEvaluation> = emptyList(),
+        nowMillis: Long = System.currentTimeMillis()
+    ): UnifiedDailyPlanResult = withContext(Dispatchers.IO) {
+        val cleanKey = apiKey.trim()
+        if (cleanKey.isEmpty()) {
+            return@withContext UnifiedDailyPlanResult.FallbackToLocal(
+                friendlyMessage = "Isi Gemini API Key di Pengaturan terlebih dahulu."
+            )
+        }
+        if (cleanKey.startsWith("gsk_")) {
+            return@withContext AiCoachService.generateUnifiedDailyPlanDetailed(
+                provider = AiProvider.GROQ,
+                apiKey = cleanKey,
+                sessions = sessions,
+                athleteProfile = athleteProfile,
+                recentEvaluations = recentEvaluations,
+                nowMillis = nowMillis
+            )
+        }
+
+        val combinedPrompt = buildString {
+            appendLine(AiCoachService.buildUnifiedDailySystemPrompt())
+            appendLine()
+            append(
+                AiCoachService.buildUnifiedDailyUserPrompt(
+                    sessions = sessions,
+                    athleteProfile = athleteProfile,
+                    recentEvaluations = recentEvaluations,
+                    nowMillis = nowMillis
+                )
+            )
+        }
+        val dateKey = DateTimeHelper.toLocalDateKey(nowMillis)
+
+        when (val apiCall = callGeminiApiDetailed(apiKey = cleanKey, prompt = combinedPrompt, jsonMode = true)) {
+            is GeminiHttpResult.Success -> {
+                val parsed = DailyPlanEnforcer.parseUnifiedDailyPlanJson(
+                    rawJson = apiCall.text,
+                    athleteProfile = athleteProfile,
+                    providerLabel = AiProvider.GEMINI.badgeLabel,
+                    dateKey = dateKey
+                )
+                if (parsed != null) {
+                    UnifiedDailyPlanResult.Success(parsed)
+                } else {
+                    UnifiedDailyPlanResult.FallbackToLocal(
+                        friendlyMessage = "Format program terstruktur Gemini AI kurang sesuai — menampilkan program lokal."
+                    )
+                }
+            }
+            is GeminiHttpResult.Failure -> {
+                UnifiedDailyPlanResult.FallbackToLocal(
+                    friendlyMessage = apiCall.userMessage,
+                    isOverloaded = apiCall.isOverloaded
+                )
+            }
+        }
+    }
+
+    /**
      * Menghasilkan evaluasi mingguan singkat (maks 3 poin dengan emoji) bergaya teman.
      */
     suspend fun generateWeeklyReview(
         apiKey: String,
         sessions: List<WorkoutSession>,
-        nowMillis: Long = System.currentTimeMillis()
+        nowMillis: Long = System.currentTimeMillis(),
+        athleteProfile: AthleteProfile = AthleteProfile(),
+        recentEvaluations: List<WorkoutEvaluation> = emptyList()
     ): WeeklyReviewResult = withContext(Dispatchers.IO) {
         val cleanKey = apiKey.trim()
         if (cleanKey.isEmpty()) {
@@ -243,29 +314,24 @@ object GeminiCoachService {
                 provider = AiProvider.GROQ,
                 apiKey = cleanKey,
                 sessions = sessions,
-                nowMillis = nowMillis
+                nowMillis = nowMillis,
+                athleteProfile = athleteProfile,
+                recentEvaluations = recentEvaluations
             )
         }
 
-        val fullHistoryContext = CoachHistoryAggregator.buildPromptContext(sessions, nowMillis = nowMillis)
-        val rhythm = CoachingEngine.computeWeeklyRhythm(sessions, nowMillis)
-
-        val prompt = """
-            Kamu adalah "Anti-Mager Coach", Personal Fitness Coach pribadi yang mengenal perjalanan latihan pengguna sejak awal hingga hari ini. Gaya bicaramu hangat, suportif, santai, anti-stres, dan berbahasa Indonesia natural.
-
-            Statistik 7 hari terakhir user:
-            - Hari aktif: ${rhythm.activeDaysCount}/7 hari (${rhythm.consistencyPercent}%)
-            - Total durasi aktif: ${rhythm.totalActiveMinutes} menit
-            - Jumlah sesi kekuatan/beban: ${rhythm.strengthSessionCount}
-            - Jumlah sesi kardio: ${rhythm.cardioSessionCount}
-
-            $fullHistoryContext
-
-            Buat evaluasi singkat bergaya teman (MAKSIMAL 3 poin pendek, tiap poin 1-2 kalimat, masing-masing diawali emoji yang sesuai, tanpa tabel atau markdown rumit):
-            1. Apresiasi minggu ini & progres jangka panjang (WAJIB sebutkan angka nyata, rekor pribadi, streak, atau perubahan tren bulan ini vs bulan lalu dari data di atas; jika masih 0 sesi, beri semangat ramah untuk mulai pelan).
-            2. Keseimbangan tubuh & pola kebiasaan (komentar santai soal kardio, beban/bodyweight, recovery, serta hari paling aktif vs hari rawan mager).
-            3. 1 Fokus latihan bertahap untuk minggu depan (progressive overload saat konsisten, atau active recovery saat lelah/baru kembali setelah absen).
-        """.trimIndent()
+        val prompt = buildString {
+            appendLine("Kamu adalah \"Anti-Mager Coach\", Personal Fitness Coach pribadi yang mengenal perjalanan latihan pengguna sejak awal hingga hari ini. Gaya bicaramu hangat, suportif, santai, anti-stres, dan berbahasa Indonesia natural.")
+            appendLine()
+            append(
+                AiCoachService.buildWeeklyUserPrompt(
+                    sessions = sessions,
+                    nowMillis = nowMillis,
+                    athleteProfile = athleteProfile,
+                    recentEvaluations = recentEvaluations
+                )
+            )
+        }
 
         when (val apiCall = callGeminiApiDetailed(apiKey = cleanKey, prompt = prompt, jsonMode = false)) {
             is GeminiHttpResult.Success -> {

@@ -83,6 +83,7 @@ import com.example.data.AppBackupSnapshot
 import com.example.data.ReminderSettings
 import com.example.domain.DateTimeHelper
 import com.example.health.HealthConnectAvailability
+import com.example.model.AthleteProfile
 import com.example.ui.CloudSyncStatus
 import com.example.ui.theme.AntiMagerTheme
 import com.example.ui.theme.AppThemeMode
@@ -108,6 +109,8 @@ fun SettingsSyncBottomSheet(
     aiProvider: AiProvider,
     aiApiKey: String,
     groqModelName: String,
+    athleteProfile: AthleteProfile = AthleteProfile(),
+    onSaveAthleteProfile: (AthleteProfile) -> Unit = {},
     onSelectAiProvider: (AiProvider) -> Unit,
     onSaveAiApiKey: (AiProvider, String, String?) -> Unit,
     onSaveGroqModel: (String) -> Unit,
@@ -188,6 +191,12 @@ fun SettingsSyncBottomSheet(
                     onSignOutRequest = { showSignOutConfirmDialog = true }
                 )
             }
+
+            // Athlete Profile Card (saved locally & included in JSON Backup, always sent to AI Coach)
+            AthleteProfileSettingsCard(
+                savedProfile = athleteProfile,
+                onSaveProfile = onSaveAthleteProfile
+            )
 
             // Multi-Provider AI Coach Card (Groq Default + Gemini Backup, Local SharedPreferences only)
             GeminiAiSettingsCard(

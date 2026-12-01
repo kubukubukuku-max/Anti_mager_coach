@@ -190,4 +190,28 @@
     <string name="weekly_ai_review_missing_key">Masukkan API Key Groq atau Gemini terlebih dahulu di menu Pengaturan agar AI Coach bisa meninjau ritme mingguanmu.</string>
     <string name="action_open_settings">Buka Pengaturan</string>
     <string name="action_retry">Coba Lagi</string>
+
+    <!-- Athlete Profile (v1.3.0) -->
+    <string name="settings_athlete_profile_title">Profil Atlet</string>
+    <string name="settings_athlete_profile_subtitle">Tersimpan lokal &amp; ikut di Backup JSON — selalu dibaca AI Coach di setiap rekomendasi</string>
+    <string name="athlete_goal_label">Target Utama</string>
+    <string name="athlete_level_label">Level Kebugaran</string>
+    <string name="athlete_frequency_label">Target Frekuensi: %1$d hari / minggu</string>
+    <string name="athlete_equipment_label">Alat yang Tersedia (bisa pilih lebih dari satu)</string>
+    <string name="athlete_body_notes_label">Catatan Kondisi Tubuh / Keluhan (Opsional)</string>
+    <string name="athlete_body_notes_placeholder">Contoh: lutut kanan sensitif, punggung bawah mudah pegal</string>
+    <string name="action_save_athlete_profile">Simpan Profil Atlet</string>
+    <string name="action_athlete_profile_saved">Profil Atlet Tersimpan ✓</string>
+
+    <!-- Structured Workout Program & RPE Evaluation (v1.3.0) -->
+    <string name="program_warmup_label">Pemanasan Singkat</string>
+    <string name="program_exercises_header">Daftar Gerakan (%1$d)</string>
+    <string name="action_finish_workout_evaluate">Selesai Latihan</string>
+    <string name="action_finish_rest_evaluate">Selesai &amp; Catat Evaluasi</string>
+    <string name="weekly_plan_card_title">Rencana Mingguan (7 Hari)</string>
+    <string name="weekly_plan_card_subtitle">Ketuk untuk melihat pembagian fokus Senin–Minggu</string>
+    <string name="rpe_dialog_title">Bagaimana rasa latihan tadi?</string>
+    <string name="rpe_dialog_subtitle">Feedback ini disimpan dan dipakai AI Coach agar beban latihan berikutnya makin pas untuk tubuhmu.</string>
+    <string name="rpe_dialog_note_placeholder">Catatan singkat opsional (mis. bahu agak pegal / terasa enteng)</string>
+    <string name="action_save_evaluation">Simpan Evaluasi</string>
 </resources>

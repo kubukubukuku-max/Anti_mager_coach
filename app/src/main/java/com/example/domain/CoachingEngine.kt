@@ -1,12 +1,22 @@
 package com.example.domain
 
+import com.example.model.AthleteGoal
+import com.example.model.AthleteProfile
+import com.example.model.DailyCoachPlan
 import com.example.model.DailyRecommendation
 import com.example.model.DayRhythmIndicator
 import com.example.model.DumbbellItem
+import com.example.model.EquipmentOption
+import com.example.model.FitnessLevel
+import com.example.model.ModeWorkoutProgram
+import com.example.model.PlannedExercise
+import com.example.model.ReadinessStatus
+import com.example.model.RpeFeedbackRating
 import com.example.model.SportType
 import com.example.model.SuggestionOption
 import com.example.model.TodayStatus
 import com.example.model.WeeklyRhythmSummary
+import com.example.model.WorkoutEvaluation
 import com.example.model.WorkoutInsights
 import com.example.model.WorkoutSession
 
@@ -119,6 +129,461 @@ object CoachingEngine {
             TodayStatus.TIRED -> buildTiredRecommendation(sessions, insights, nowMillis)
             TodayStatus.BUSY -> buildBusyRecommendation(sessions, insights, nowMillis)
         }
+    }
+
+    /**
+     * Menghasilkan rencana harian terpusat 3 mode (Senggang, Waktu Mepet, Agak Capek) +
+     * status kesiapan tunggal (`WAJIB_ISTIRAHAT`, `PEMULIHAN_AKTIF`, `SIAP_LATIHAN`) +
+     * rencana mingguan 7 hari secara lokal/offline tanpa kontradiksi antar mode.
+     */
+    fun generateUnifiedDailyPlan(
+        sessions: List<WorkoutSession>,
+        athleteProfile: AthleteProfile = AthleteProfile(),
+        recentEvaluations: List<WorkoutEvaluation> = emptyList(),
+        nowMillis: Long = System.currentTimeMillis()
+    ): DailyCoachPlan {
+        val profile = athleteProfile.normalized()
+        val insights = analyzeInsights(sessions, nowMillis)
+        val dateKey = DateTimeHelper.toLocalDateKey(nowMillis)
+        val latestEval = recentEvaluations.maxByOrNull { it.evaluatedAtMillis }
+        val latestEvalRecent = latestEval != null &&
+            DateTimeHelper.calendarDaysBetween(latestEval.evaluatedAtMillis, nowMillis) in 0..2
+
+        val bodyNotesLower = profile.bodyConditionNotes.lowercase()
+        val kneeSensitive = bodyNotesLower.contains("lutut") || bodyNotesLower.contains("knee") ||
+            bodyNotesLower.contains("engkel") || bodyNotesLower.contains("ankle")
+        val lowerBackSensitive = bodyNotesLower.contains("punggung") || bodyNotesLower.contains("pinggang") ||
+            bodyNotesLower.contains("back")
+
+        val todayHeavySession = sessions.any { session ->
+            val millis = DateTimeHelper.parseIsoToMillis(session.startedAtIso) ?: return@any false
+            DateTimeHelper.calendarDaysBetween(millis, nowMillis) == 0 &&
+                session.sportType.isActiveMovement &&
+                (session.rpe >= 8 || session.durationMin >= 60)
+        }
+
+        val (readinessStatus, readinessReason) = when {
+            latestEvalRecent && latestEval?.rating == RpeFeedbackRating.HAS_PAIN -> {
+                val noteSnippet = latestEval.notes?.takeIf { it.isNotBlank() }?.let { " (\"$it\")" }.orEmpty()
+                ReadinessStatus.WAJIB_ISTIRAHAT to
+                    "Evaluasi terakhirmu melaporkan ada nyeri$noteSnippet. Hari ini fokus pemulihan penuh tanpa latihan berat."
+            }
+            insights.consecutiveActiveDays >= 5 -> {
+                ReadinessStatus.WAJIB_ISTIRAHAT to
+                    "Kamu sudah aktif ${insights.consecutiveActiveDays} hari beruntun tanpa jeda! Tubuh wajib istirahat agar otot pulih dan makin kuat."
+            }
+            todayHeavySession -> {
+                ReadinessStatus.WAJIB_ISTIRAHAT to
+                    "Hari ini sudah tercatat sesi berintensitas tinggi. Tutup hari dengan istirahat atau peregangan lembut saja."
+            }
+            insights.consecutiveActiveDays >= 4 -> {
+                ReadinessStatus.PEMULIHAN_AKTIF to
+                    "Sudah ${insights.consecutiveActiveDays} hari beruntun aktif — saatnya pemulihan aktif ringan agar konsistensi tetap awet."
+            }
+            latestEvalRecent && latestEval?.rating == RpeFeedbackRating.TOO_HARD -> {
+                ReadinessStatus.PEMULIHAN_AKTIF to
+                    "Sesi terakhir terasa berat banget (${latestEval.sessionTitle}). Hari ini turunkan beban ke pemulihan aktif agar badan kembali segar."
+            }
+            insights.lastSession != null && insights.lastSession.rpe >= 8 -> {
+                val shortSrc = describeSessionShort(insights.lastSession, nowMillis)
+                ReadinessStatus.PEMULIHAN_AKTIF to
+                    "Otot masih memulihkan diri setelah $shortSrc (RPE ${insights.lastSession.rpe}/10). Pilih gerak lembut atau jalan santai."
+            }
+            else -> {
+                val reason = when {
+                    sessions.isEmpty() ->
+                        "Siap memulai! Program disesuaikan untuk level ${profile.fitnessLevel.label} dengan target ${profile.primaryGoal.label}."
+                    latestEvalRecent && latestEval?.rating == RpeFeedbackRating.TOO_LIGHT ->
+                        "Kondisi bugar & sesi terakhir terasa ringan — siap progressive overload bertahap hari ini."
+                    insights.isLowerBodyFatigued -> {
+                        val src = describeSessionShort(insights.lowerBodyFatigueSource, nowMillis)
+                        "Tubuh siap latihan! Karena kaki masih pulih dari $src, hari ini difokuskan ke Tubuh Atas & Core."
+                    }
+                    else ->
+                        "Kondisi tubuh siap latihan (${insights.weeklyCardioCount} kardio • ${insights.weeklyStrengthCount} beban dalam 7 hari terakhir)."
+                }
+                ReadinessStatus.SIAP_LATIHAN to reason
+            }
+        }
+
+        val weeklyPlan = DailyPlanEnforcer.buildDefaultWeeklySplit(profile)
+
+        val rawPlan = when (readinessStatus) {
+            ReadinessStatus.WAJIB_ISTIRAHAT -> {
+                DailyCoachPlan(
+                    readinessStatus = readinessStatus,
+                    readinessReason = readinessReason,
+                    senggang = ModeWorkoutProgram(
+                        judulSesi = "Istirahat Total & Peregangan Lembut",
+                        fokusOtot = "Pemulihan Penuh & Peregangan",
+                        sportType = SportType.REST,
+                        estimasiMenit = 12,
+                        pemanasanSingkat = "Tarik napas pelan 5 kali sambil mengendurkan bahu dan rahang.",
+                        catatanSingkat = "Tidak ada latihan berat hari ini. Peregangan lembut 10–15 menit membantu meredakan ketegangan otot.",
+                        daftarGerakan = DailyPlanEnforcer.defaultFullRestStretchExercises()
+                    ),
+                    waktuMepet = ModeWorkoutProgram(
+                        judulSesi = "Peregangan Leher, Bahu & Punggung",
+                        fokusOtot = "Rilis Kaku Tubuh Atas",
+                        sportType = SportType.REST,
+                        estimasiMenit = 4,
+                        pemanasanSingkat = "Duduk tegak nyaman, rilekskan tangan di paha.",
+                        catatanSingkat = "Cukup 3–5 menit di sela kesibukan untuk menjaga badan tetap nyaman saat hari istirahat.",
+                        daftarGerakan = DailyPlanEnforcer.defaultQuickNeckShoulderStretches()
+                    ),
+                    agakCapek = ModeWorkoutProgram(
+                        judulSesi = "Istirahat Total: Tidur, Hidrasi & Napas",
+                        fokusOtot = "Istirahat Total (0 Menit Olahraga)",
+                        sportType = SportType.REST,
+                        estimasiMenit = 0,
+                        pemanasanSingkat = "Tidak perlu olahraga — fokus istirahat nyaman.",
+                        catatanSingkat = "Fokus penuh pada minum cukup air, relaksasi napas, dan tidur lebih awal tanpa rasa bersalah.",
+                        daftarGerakan = DailyPlanEnforcer.defaultZeroMinRecoveryProtocol()
+                    ),
+                    rencanaMingguan = weeklyPlan,
+                    isAiGenerated = false,
+                    providerLabel = "Aturan Lokal",
+                    generatedDateKey = dateKey
+                )
+            }
+
+            ReadinessStatus.PEMULIHAN_AKTIF -> {
+                DailyCoachPlan(
+                    readinessStatus = readinessStatus,
+                    readinessReason = readinessReason,
+                    senggang = ModeWorkoutProgram(
+                        judulSesi = "Jalan Santai & Mobilitas Menyeluruh",
+                        fokusOtot = "Pemulihan Aktif & Sirkulasi",
+                        sportType = SportType.WALKING,
+                        estimasiMenit = 25,
+                        pemanasanSingkat = "Putar pergelangan kaki, pinggul, dan bahu santai 2 menit.",
+                        catatanSingkat = "Gerak ringan RPE 2–3 untuk membantu aliran darah dan mempercepat pemulihan otot.",
+                        daftarGerakan = DailyPlanEnforcer.defaultActiveRecoveryFullExercises()
+                    ),
+                    waktuMepet = ModeWorkoutProgram(
+                        judulSesi = "Jalan Ringan & Mobilitas Singkat",
+                        fokusOtot = "Mobilitas Sendi & Peregangan",
+                        sportType = SportType.WALKING,
+                        estimasiMenit = 12,
+                        pemanasanSingkat = "Putar bahu dan tarik napas dalam 1 menit.",
+                        catatanSingkat = "Versi padat 12 menit agar sirkulasi tetap lancar di tengah jadwal padat.",
+                        daftarGerakan = DailyPlanEnforcer.defaultActiveRecoveryCompactExercises()
+                    ),
+                    agakCapek = ModeWorkoutProgram(
+                        judulSesi = "Peregangan Lembut di Matras",
+                        fokusOtot = "Relaksasi Otot & Napas",
+                        sportType = SportType.REST,
+                        estimasiMenit = 10,
+                        pemanasanSingkat = "Duduk rileks di matras dan atur napas perlahan 1 menit.",
+                        catatanSingkat = "Peregangan pelan tanpa target intensitas, berhenti kapan pun tubuh terasa cukup.",
+                        daftarGerakan = DailyPlanEnforcer.defaultFullRestStretchExercises()
+                    ),
+                    rencanaMingguan = weeklyPlan,
+                    isAiGenerated = false,
+                    providerLabel = "Aturan Lokal",
+                    generatedDateKey = dateKey
+                )
+            }
+
+            ReadinessStatus.SIAP_LATIHAN -> {
+                val progressionBoost = insights.readyForProgression ||
+                    (latestEvalRecent && latestEval?.rating == RpeFeedbackRating.TOO_LIGHT)
+                buildReadyUnifiedPlan(
+                    profile = profile,
+                    insights = insights,
+                    readinessReason = readinessReason,
+                    weeklyPlan = weeklyPlan,
+                    dateKey = dateKey,
+                    progressionBoost = progressionBoost,
+                    kneeSensitive = kneeSensitive,
+                    lowerBackSensitive = lowerBackSensitive
+                )
+            }
+        }
+
+        return DailyPlanEnforcer.enforceHierarchy(rawPlan, profile)
+    }
+
+    private fun buildReadyUnifiedPlan(
+        profile: AthleteProfile,
+        insights: WorkoutInsights,
+        readinessReason: String,
+        weeklyPlan: List<com.example.model.WeeklySplitDay>,
+        dateKey: String,
+        progressionBoost: Boolean,
+        kneeSensitive: Boolean,
+        lowerBackSensitive: Boolean
+    ): DailyCoachPlan {
+        val hasDumbbell = profile.hasEquipment(EquipmentOption.DUMBBELL) || profile.hasEquipment(EquipmentOption.GYM)
+        val hasPullUpBar = profile.hasEquipment(EquipmentOption.PULL_UP_BAR)
+        val hasBand = profile.hasEquipment(EquipmentOption.RESISTANCE_BAND)
+        val hasRunningShoes = profile.hasEquipment(EquipmentOption.RUNNING_SHOES)
+
+        val setsFull = when (profile.fitnessLevel) {
+            FitnessLevel.BEGINNER -> if (progressionBoost) "3 set" else "3 set"
+            FitnessLevel.INTERMEDIATE -> if (progressionBoost) "4 set" else "3 set"
+            FitnessLevel.ADVANCED -> "4 set"
+        }
+        val repsFull = when {
+            progressionBoost -> "12-14 rep"
+            profile.fitnessLevel == FitnessLevel.BEGINNER -> "8-10 rep"
+            profile.fitnessLevel == FitnessLevel.INTERMEDIATE -> "10-12 rep"
+            else -> "12-15 rep"
+        }
+        val progressionText = if (progressionBoost) {
+            " Progres naik level: tambah +1–2 repetisi atau sedikit beban dengan teknik tetap rapi."
+        } else {
+            ""
+        }
+        val conditionReminder = if (profile.bodyConditionNotes.isNotBlank()) {
+            " Catatan tubuhmu (${profile.bodyConditionNotes}) sudah diperhitungkan."
+        } else {
+            ""
+        }
+
+        // Decide today's primary focus cleanly
+        val chooseCardioToday = !insights.isLowerBodyFatigued &&
+            !kneeSensitive &&
+            (profile.primaryGoal == AthleteGoal.STAMINA_RUNNING ||
+                (insights.weeklyCardioCount == 0 && insights.weeklyStrengthCount >= 1))
+
+        if (chooseCardioToday) {
+            val cardioSport = if (hasRunningShoes) SportType.RUNNING else SportType.WALKING
+            val fullTitle = if (hasRunningShoes) "Lari Santai Zona 2 & Core" else "Jalan Cepat Ritme Stabil & Core"
+            val fullExercises = listOf(
+                PlannedExercise(
+                    namaGerakan = if (hasRunningShoes) "Lari Santai Zona 2 (Talk Test)" else "Jalan Cepat Ritme Stabil",
+                    set = "1 set",
+                    repetisiAtauDurasi = if (profile.fitnessLevel == FitnessLevel.BEGINNER) "22-25 menit" else "30 menit",
+                    istirahatDetik = "-",
+                    tipsTeknik = "Jaga kecepatan cukup pelan hingga masih nyaman mengucapkan 1 kalimat penuh."
+                ),
+                PlannedExercise(
+                    namaGerakan = "Dead Bug / Plank Core",
+                    set = "3 set",
+                    repetisiAtauDurasi = "30-40 detik",
+                    istirahatDetik = "45 detik",
+                    tipsTeknik = if (lowerBackSensitive) "Tempelkan punggung bawah ke matras sepanjang gerakan agar pinggang aman." else "Kencangkan perut dan atur napas stabil."
+                ),
+                PlannedExercise(
+                    namaGerakan = "Pendinginan Jalan Pelan & Peregangan Betis",
+                    set = "1 set",
+                    repetisiAtauDurasi = "5 menit",
+                    istirahatDetik = "-",
+                    tipsTeknik = "Turunkan detak jantung bertahap lalu regangkan betis dan paha belakang."
+                )
+            )
+            val compactExercises = listOf(
+                PlannedExercise(
+                    namaGerakan = if (hasRunningShoes) "Jogging Ringkas / Jalan Cepat" else "Jalan Cepat Padat",
+                    set = "1 set",
+                    repetisiAtauDurasi = "10 menit",
+                    istirahatDetik = "-",
+                    tipsTeknik = "Set timer 5 menit pergi dan 5 menit pulang dengan napas tetap terkontrol."
+                ),
+                PlannedExercise(
+                    namaGerakan = "Plank Stabilitas",
+                    set = "2 set",
+                    repetisiAtauDurasi = "30 detik",
+                    istirahatDetik = "30 detik",
+                    tipsTeknik = "Jaga tubuh lurus dari kepala sampai tumit tanpa menahan napas."
+                )
+            )
+            return DailyCoachPlan(
+                readinessStatus = ReadinessStatus.SIAP_LATIHAN,
+                readinessReason = readinessReason,
+                senggang = ModeWorkoutProgram(
+                    judulSesi = fullTitle,
+                    fokusOtot = "Kardio Zona 2 & Core",
+                    sportType = cardioSport,
+                    estimasiMenit = 35,
+                    pemanasanSingkat = "Jalan santai 3 menit dilanjutkan ayunan kaki dan rotasi pergelangan 2 menit.",
+                    catatanSingkat = "Membangun stamina jantung secara nyaman sesuai target ${profile.primaryGoal.label}.$progressionText$conditionReminder",
+                    daftarGerakan = fullExercises
+                ),
+                waktuMepet = ModeWorkoutProgram(
+                    judulSesi = "Kardio Padat 12 Menit",
+                    fokusOtot = "Kardio Zona 2 & Core",
+                    sportType = cardioSport,
+                    estimasiMenit = 12,
+                    pemanasanSingkat = "Jalan di tempat & putar pergelangan kaki 2 menit.",
+                    catatanSingkat = "Versi padat dengan target aerobik sama agar ritme tetap terjaga di jadwal sibuk.",
+                    daftarGerakan = compactExercises
+                ),
+                agakCapek = ModeWorkoutProgram(
+                    judulSesi = "Jalan Santai Low-Impact & Core Ringan",
+                    fokusOtot = "Kardio Ringan (Low-Impact)",
+                    sportType = SportType.WALKING,
+                    estimasiMenit = 12,
+                    pemanasanSingkat = "Putar bahu & tarik napas dalam 1 menit.",
+                    catatanSingkat = "Versi ramah energi tanpa benturan keras agar tetap gerak tanpa kelelahan.$conditionReminder",
+                    daftarGerakan = DailyPlanEnforcer.defaultLowImpactLightExercises()
+                ),
+                rencanaMingguan = weeklyPlan,
+                isAiGenerated = false,
+                providerLabel = "Aturan Lokal",
+                generatedDateKey = dateKey
+            )
+        }
+
+        // Strength focus: Upper & Core if lower body fatigued or knee sensitive; else Full Body
+        val upperFocus = insights.isLowerBodyFatigued || kneeSensitive
+        val focusLabel = if (upperFocus) "Upper Body & Core" else "Full Body & Core"
+        val fullExercises = if (upperFocus) {
+            buildList {
+                add(
+                    PlannedExercise(
+                        namaGerakan = if (hasDumbbell) "Dumbbell Floor Press" else "Push-up / Incline Push-up",
+                        set = setsFull,
+                        repetisiAtauDurasi = repsFull,
+                        istirahatDetik = "60 detik",
+                        tipsTeknik = "Jaga sudut siku sekitar 45 derajat dan turunkan perlahan dengan kontrol."
+                    )
+                )
+                add(
+                    PlannedExercise(
+                        namaGerakan = when {
+                            hasPullUpBar && profile.fitnessLevel != FitnessLevel.BEGINNER -> "Pull-up / Negative Pull-up"
+                            hasDumbbell -> "One-Arm Dumbbell Row"
+                            hasBand -> "Resistance Band Row"
+                            else -> "Prone Y-T-W / Towel Row"
+                        },
+                        set = setsFull,
+                        repetisiAtauDurasi = repsFull,
+                        istirahatDetik = "60 detik",
+                        tipsTeknik = if (lowerBackSensitive) "Tumpu satu tangan di kursi/meja agar punggung bawah tetap netral." else "Tarik siku ke belakang dan remas otot punggung atas."
+                    )
+                )
+                add(
+                    PlannedExercise(
+                        namaGerakan = when {
+                            hasDumbbell -> "Seated Dumbbell Overhead Press"
+                            hasBand -> "Band Shoulder Press"
+                            else -> "Pike Push-up Ringan / Wall Angels"
+                        },
+                        set = setsFull,
+                        repetisiAtauDurasi = repsFull,
+                        istirahatDetik = "60 detik",
+                        tipsTeknik = "Kencangkan perut agar punggung tidak melengkung saat mendorong ke atas."
+                    )
+                )
+                add(
+                    PlannedExercise(
+                        namaGerakan = if (lowerBackSensitive) "Dead Bug Pelan" else "Plank Stabilitas",
+                        set = "3 set",
+                        repetisiAtauDurasi = if (lowerBackSensitive) "10 rep/sisi" else "35-45 detik",
+                        istirahatDetik = "45 detik",
+                        tipsTeknik = "Fokus napas stabil dan jaga pinggul sejajar."
+                    )
+                )
+            }
+        } else {
+            buildList {
+                add(
+                    PlannedExercise(
+                        namaGerakan = if (hasDumbbell) "Goblet Squat (Dumbbell)" else "Bodyweight Squat",
+                        set = setsFull,
+                        repetisiAtauDurasi = repsFull,
+                        istirahatDetik = "60 detik",
+                        tipsTeknik = "Dorong pinggul ke belakang, jaga dada tegak dan tumit menempel penuh."
+                    )
+                )
+                add(
+                    PlannedExercise(
+                        namaGerakan = if (hasDumbbell) "Dumbbell Floor Press" else "Push-up / Knee Push-up",
+                        set = setsFull,
+                        repetisiAtauDurasi = repsFull,
+                        istirahatDetik = "60 detik",
+                        tipsTeknik = "Turunkan badan terkontrol dan dorong naik sambil menghembuskan napas."
+                    )
+                )
+                add(
+                    PlannedExercise(
+                        namaGerakan = when {
+                            hasDumbbell -> "Bent-Over Dumbbell Row"
+                            hasBand -> "Resistance Band Row"
+                            else -> "Glute Bridge"
+                        },
+                        set = setsFull,
+                        repetisiAtauDurasi = repsFull,
+                        istirahatDetik = "60 detik",
+                        tipsTeknik = if (lowerBackSensitive) "Jaga tulang belakang netral dan kencangkan perut." else "Tarik stabil dan tahan 1 detik di puncak kontraksi."
+                    )
+                )
+                add(
+                    PlannedExercise(
+                        namaGerakan = "Bird-Dog & Plank",
+                        set = "3 set",
+                        repetisiAtauDurasi = "30-40 detik",
+                        istirahatDetik = "45 detik",
+                        tipsTeknik = "Gerakkan pelan tanpa mengayun pinggul untuk menguatkan core."
+                    )
+                )
+            }
+        }
+
+        val compactExercises = fullExercises.take(3).map {
+            it.copy(set = "2 set", istirahatDetik = "30-45 detik")
+        }
+        val lightExercises = listOf(
+            PlannedExercise(
+                namaGerakan = fullExercises.first().namaGerakan,
+                set = "2 set",
+                repetisiAtauDurasi = "8-10 rep santai",
+                istirahatDetik = "60 detik",
+                tipsTeknik = "Lakukan dengan tempo rileks dan fokus pada teknik nyaman tanpa ngos-ngosan."
+            ),
+            PlannedExercise(
+                namaGerakan = "Glute Bridge Pelan",
+                set = "2 set",
+                repetisiAtauDurasi = "10 rep",
+                istirahatDetik = "45 detik",
+                tipsTeknik = "Gerakan low-impact untuk mengaktifkan bokong dan punggung bawah dengan aman."
+            ),
+            PlannedExercise(
+                namaGerakan = "Bird-Dog Core",
+                set = "2 set",
+                repetisiAtauDurasi = "8 rep/sisi",
+                istirahatDetik = "45 detik",
+                tipsTeknik = "Tarik napas tenang dan jaga bahu tetap rileks."
+            )
+        )
+
+        return DailyCoachPlan(
+            readinessStatus = ReadinessStatus.SIAP_LATIHAN,
+            readinessReason = readinessReason,
+            senggang = ModeWorkoutProgram(
+                judulSesi = if (upperFocus) "Penguatan Upper Body & Core" else "Full Body Terstruktur",
+                fokusOtot = focusLabel,
+                sportType = SportType.DUMBBELL,
+                estimasiMenit = if (profile.fitnessLevel == FitnessLevel.BEGINNER) 32 else 40,
+                pemanasanSingkat = "Pemanasan dinamis 5 menit: arm circle, torso twist, dan 1 set pemanasan tanpa beban.",
+                catatanSingkat = "Program penuh sesuai alatmu untuk target ${profile.primaryGoal.label}.$progressionText$conditionReminder",
+                daftarGerakan = fullExercises
+            ),
+            waktuMepet = ModeWorkoutProgram(
+                judulSesi = "Sirkuit Padat: $focusLabel",
+                fokusOtot = focusLabel,
+                sportType = SportType.DUMBBELL,
+                estimasiMenit = 14,
+                pemanasanSingkat = "Putar bahu, pergelangan tangan & pinggul 2 menit.",
+                catatanSingkat = "Versi padat 14 menit dengan fokus otot sama ($focusLabel) — cepat tapi tetap efektif.",
+                daftarGerakan = compactExercises
+            ),
+            agakCapek = ModeWorkoutProgram(
+                judulSesi = "Volume Ringan Low-Impact ($focusLabel)",
+                fokusOtot = "$focusLabel (Ringan)",
+                sportType = SportType.DUMBBELL,
+                estimasiMenit = 12,
+                pemanasanSingkat = "Peregangan lembut bahu dan punggung 2 menit.",
+                catatanSingkat = "Volume dikurangi agar ramah energi dan tidak memicu kelelahan berlebih.$conditionReminder",
+                daftarGerakan = lightExercises
+            ),
+            rencanaMingguan = weeklyPlan,
+            isAiGenerated = false,
+            providerLabel = "Aturan Lokal",
+            generatedDateKey = dateKey
+        )
     }
 
     fun computeWeeklyRhythm(

@@ -2,10 +2,16 @@ package com.example
 
 import com.example.data.AppBackupCodec
 import com.example.data.ReminderSettings
+import com.example.model.AthleteGoal
+import com.example.model.AthleteProfile
 import com.example.model.DumbbellItem
+import com.example.model.EquipmentOption
+import com.example.model.FitnessLevel
+import com.example.model.RpeFeedbackRating
 import com.example.model.SessionSource
 import com.example.model.SportType
 import com.example.model.TodayStatus
+import com.example.model.WorkoutEvaluation
 import com.example.model.WorkoutSession
 import com.example.ui.theme.AppThemeMode
 import org.junit.Assert.assertEquals
@@ -104,5 +110,89 @@ class AppBackupCodecTest {
         assertTrue(AppBackupCodec.decodeFromJson("").isFailure)
         assertTrue(AppBackupCodec.decodeFromJson("{broken json").isFailure)
         assertTrue(AppBackupCodec.decodeFromJson("{\"hello\":\"world\"}").isFailure)
+    }
+
+    @Test
+    fun backupRoundTripPreservesAthleteProfileAndWorkoutEvaluationsWithoutApiKeys() {
+        val profile = AthleteProfile(
+            primaryGoal = AthleteGoal.STAMINA_RUNNING,
+            fitnessLevel = FitnessLevel.ADVANCED,
+            weeklyFrequencyDays = 5,
+            availableEquipment = listOf(EquipmentOption.RUNNING_SHOES, EquipmentOption.DUMBBELL),
+            bodyConditionNotes = "punggung bawah mudah pegal"
+        )
+        val evaluation = WorkoutEvaluation(
+            id = "eval-101",
+            evaluatedAtIso = "2026-11-23T08:00:00Z",
+            evaluatedAtMillis = 1_750_000_000_000L,
+            sessionTitle = "Zona 2 Easy Run",
+            focusMuscle = "Aerobik & Kaki",
+            sportType = SportType.RUNNING,
+            durationMin = 35,
+            modeUsed = TodayStatus.FRESH,
+            rating = RpeFeedbackRating.JUST_RIGHT,
+            notes = "Napas enak banget"
+        )
+
+        val snapshot = AppBackupCodec.createSnapshot(
+            sessions = emptyList(),
+            themeMode = AppThemeMode.WARM_CREAM,
+            reminderSettings = ReminderSettings(enabled = false, hour = 7, minute = 0),
+            selectedAiProvider = AiProvider.GROQ,
+            todayStatus = TodayStatus.FRESH,
+            displayName = "Rina",
+            appVersion = "1.3.0",
+            athleteProfile = profile,
+            workoutEvaluations = listOf(evaluation)
+        )
+
+        val json = AppBackupCodec.encodeToJson(snapshot)
+        assertFalse(json.contains("apiKey", ignoreCase = true))
+        assertFalse(json.contains("gsk_"))
+        assertTrue(json.contains("punggung bawah mudah pegal"))
+        assertTrue(json.contains("eval-101"))
+
+        val restored = AppBackupCodec.decodeFromJson(json).getOrThrow()
+        assertTrue(restored.hasAthleteProfileSection)
+        assertEquals(AthleteGoal.STAMINA_RUNNING, restored.athleteProfile.primaryGoal)
+        assertEquals(FitnessLevel.ADVANCED, restored.athleteProfile.fitnessLevel)
+        assertEquals(5, restored.athleteProfile.weeklyFrequencyDays)
+        assertEquals(
+            setOf(EquipmentOption.RUNNING_SHOES, EquipmentOption.DUMBBELL),
+            restored.athleteProfile.availableEquipment.toSet()
+        )
+        assertEquals("punggung bawah mudah pegal", restored.athleteProfile.bodyConditionNotes)
+
+        assertEquals(1, restored.workoutEvaluations.size)
+        val restoredEval = restored.workoutEvaluations.first()
+        assertEquals("eval-101", restoredEval.id)
+        assertEquals(RpeFeedbackRating.JUST_RIGHT, restoredEval.rating)
+        assertEquals("Napas enak banget", restoredEval.notes)
+    }
+
+    @Test
+    fun v1BackupWithoutAthleteProfileDecodesSafelyWithDefaultFlagFalse() {
+        val v1Json = """
+            {
+              "schemaVersion": 1,
+              "exportedAtIso": "2026-11-23T08:00:00Z",
+              "appVersion": "1.2.0",
+              "profileSummary": { "displayName": "Andi" },
+              "preferences": {
+                "themeMode": "LIGHT",
+                "reminderEnabled": false,
+                "reminderHour": 18,
+                "reminderMinute": 0,
+                "selectedAiProvider": "GROQ",
+                "todayStatus": "FRESH"
+              },
+              "workoutSessions": []
+            }
+        """.trimIndent()
+
+        val restored = AppBackupCodec.decodeFromJson(v1Json).getOrThrow()
+        assertTrue(restored.hasPreferencesSection)
+        assertFalse(restored.hasAthleteProfileSection)
+        assertTrue(restored.workoutEvaluations.isEmpty())
     }
 }

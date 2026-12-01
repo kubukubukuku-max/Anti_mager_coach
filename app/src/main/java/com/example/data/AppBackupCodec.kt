@@ -3,10 +3,16 @@ package com.example.data
 import com.example.AiProvider
 import com.example.domain.CoachingEngine
 import com.example.domain.DateTimeHelper
+import com.example.model.AthleteGoal
+import com.example.model.AthleteProfile
 import com.example.model.DumbbellItem
+import com.example.model.EquipmentOption
+import com.example.model.FitnessLevel
+import com.example.model.RpeFeedbackRating
 import com.example.model.SessionSource
 import com.example.model.SportType
 import com.example.model.TodayStatus
+import com.example.model.WorkoutEvaluation
 import com.example.model.WorkoutSession
 import com.example.ui.theme.AppThemeMode
 import com.squareup.moshi.Moshi
@@ -37,12 +43,15 @@ data class AppBackupSnapshot(
     val appVersion: String = "",
     val exportedAtIso: String = DateTimeHelper.formatNowIso(),
     val profileSummary: BackupProfileSummary = BackupProfileSummary(),
+    val athleteProfile: AthleteProfile = AthleteProfile(),
+    val hasAthleteProfileSection: Boolean = false,
     val preferences: BackupPreferences = BackupPreferences(),
     val workoutSessions: List<WorkoutSession> = emptyList(),
+    val workoutEvaluations: List<WorkoutEvaluation> = emptyList(),
     val hasPreferencesSection: Boolean = true
 ) {
     companion object {
-        const val CURRENT_SCHEMA_VERSION = 1
+        const val CURRENT_SCHEMA_VERSION = 2
     }
 }
 
@@ -80,13 +89,16 @@ object AppBackupCodec {
         todayStatus: TodayStatus,
         displayName: String? = null,
         appVersion: String = "",
-        nowMillis: Long = System.currentTimeMillis()
+        nowMillis: Long = System.currentTimeMillis(),
+        athleteProfile: AthleteProfile = AthleteProfile(),
+        workoutEvaluations: List<WorkoutEvaluation> = emptyList()
     ): AppBackupSnapshot {
         val rhythm = CoachingEngine.computeWeeklyRhythm(sessions, nowMillis)
         val insights = CoachingEngine.analyzeInsights(sessions, nowMillis)
         val sortedSessions = sessions.sortedByDescending {
             DateTimeHelper.parseIsoToMillis(it.startedAtIso) ?: 0L
         }
+        val sortedEvals = workoutEvaluations.sortedByDescending { it.evaluatedAtMillis }
         return AppBackupSnapshot(
             schemaVersion = AppBackupSnapshot.CURRENT_SCHEMA_VERSION,
             appName = "Anti-Mager Coach",
@@ -98,6 +110,8 @@ object AppBackupCodec {
                 consecutiveActiveDays = insights.consecutiveActiveDays,
                 totalActiveMinutesLast7 = rhythm.totalActiveMinutes
             ),
+            athleteProfile = athleteProfile.normalized(),
+            hasAthleteProfileSection = true,
             preferences = BackupPreferences(
                 themeMode = themeMode,
                 reminderSettings = reminderSettings,
@@ -105,6 +119,7 @@ object AppBackupCodec {
                 todayStatus = todayStatus
             ),
             workoutSessions = sortedSessions,
+            workoutEvaluations = sortedEvals,
             hasPreferencesSection = true
         )
     }
@@ -120,6 +135,15 @@ object AppBackupCodec {
             put("weeklyGoalHint", snapshot.profileSummary.weeklyGoalHint)
         }
 
+        val cleanAthlete = snapshot.athleteProfile.normalized()
+        val athleteProfileMap = linkedMapOf<String, Any?>(
+            "primaryGoal" to cleanAthlete.primaryGoal.name,
+            "fitnessLevel" to cleanAthlete.fitnessLevel.name,
+            "weeklyFrequencyDays" to cleanAthlete.weeklyFrequencyDays,
+            "availableEquipment" to cleanAthlete.availableEquipment.map { it.name },
+            "bodyConditionNotes" to cleanAthlete.bodyConditionNotes
+        )
+
         val reminderMap = linkedMapOf<String, Any?>(
             "enabled" to snapshot.preferences.reminderSettings.enabled,
             "hour" to snapshot.preferences.reminderSettings.hour.coerceIn(0, 23),
@@ -134,6 +158,7 @@ object AppBackupCodec {
         )
 
         val sessionsList = snapshot.workoutSessions.map { encodeSessionMap(it) }
+        val evaluationsList = snapshot.workoutEvaluations.map { encodeEvaluationMap(it) }
 
         val root = linkedMapOf<String, Any?>().apply {
             put("schemaVersion", snapshot.schemaVersion)
@@ -143,8 +168,12 @@ object AppBackupCodec {
             }
             put("exportedAtIso", snapshot.exportedAtIso)
             put("profileAndTargets", profileMap)
+            put("athleteProfile", athleteProfileMap)
             put("preferences", prefsMap)
             put("workoutSessions", sessionsList)
+            if (evaluationsList.isNotEmpty()) {
+                put("workoutEvaluations", evaluationsList)
+            }
         }
 
         return mapAdapter.toJson(root)
@@ -229,6 +258,26 @@ object AppBackupCodec {
                 ?: "Ritme santai & konsisten tanpa tekanan"
         )
 
+        val athleteMap = root["athleteProfile"] as? Map<*, *>
+        val hasAthleteProfile = athleteMap != null
+        val athleteProfile = if (athleteMap != null) {
+            val rawEquip = (athleteMap["availableEquipment"] as? List<*>)
+                ?.mapNotNull { EquipmentOption.fromStored(it as? String) }
+                .orEmpty()
+            AthleteProfile(
+                primaryGoal = AthleteGoal.fromStored(athleteMap["primaryGoal"] as? String),
+                fitnessLevel = FitnessLevel.fromStored(athleteMap["fitnessLevel"] as? String),
+                weeklyFrequencyDays = numberToInt(athleteMap["weeklyFrequencyDays"], 3).coerceIn(2, 6),
+                availableEquipment = rawEquip.ifEmpty { listOf(EquipmentOption.BODYWEIGHT) },
+                bodyConditionNotes = (athleteMap["bodyConditionNotes"] as? String)?.trim()?.take(300).orEmpty()
+            ).normalized()
+        } else {
+            AthleteProfile()
+        }
+
+        val rawEvals = root["workoutEvaluations"] as? List<*>
+        val evaluations = if (rawEvals != null) parseEvaluationsList(rawEvals) else emptyList()
+
         return Result.success(
             AppBackupSnapshot(
                 schemaVersion = numberToInt(root["schemaVersion"], AppBackupSnapshot.CURRENT_SCHEMA_VERSION),
@@ -236,8 +285,11 @@ object AppBackupCodec {
                 appVersion = (root["appVersion"] as? String).orEmpty(),
                 exportedAtIso = (root["exportedAtIso"] as? String).orEmpty(),
                 profileSummary = profile,
+                athleteProfile = athleteProfile,
+                hasAthleteProfileSection = hasAthleteProfile,
                 preferences = preferences,
                 workoutSessions = sessions,
+                workoutEvaluations = evaluations,
                 hasPreferencesSection = hasPrefs
             )
         )
@@ -381,6 +433,64 @@ object AppBackupCodec {
         return result.sortedByDescending { DateTimeHelper.parseIsoToMillis(it.startedAtIso) ?: 0L }
     }
 
+    private fun encodeEvaluationMap(eval: WorkoutEvaluation): Map<String, Any?> {
+        return linkedMapOf<String, Any?>().apply {
+            put("id", eval.id)
+            put("evaluatedAtIso", eval.evaluatedAtIso)
+            put("evaluatedAtMillis", eval.evaluatedAtMillis)
+            put("sessionTitle", eval.sessionTitle)
+            put("focusMuscle", eval.focusMuscle)
+            put("sportType", eval.sportType.name)
+            put("durationMin", eval.durationMin)
+            put("modeUsed", eval.modeUsed.name)
+            put("rating", eval.rating.name)
+            if (!eval.notes.isNullOrBlank()) {
+                put("notes", eval.notes)
+            }
+        }
+    }
+
+    private fun parseEvaluationsList(rawList: List<*>): List<WorkoutEvaluation> {
+        val result = mutableListOf<WorkoutEvaluation>()
+        val seenIds = mutableSetOf<String>()
+        for (entry in rawList.take(200)) {
+            val obj = entry as? Map<*, *> ?: continue
+            val rawId = (obj["id"] as? String)?.trim().orEmpty().ifEmpty { UUID.randomUUID().toString() }
+            if (!seenIds.add(rawId)) continue
+            val iso = (obj["evaluatedAtIso"] as? String)?.trim().orEmpty().ifEmpty { DateTimeHelper.formatNowIso() }
+            val millis = numberToLongOrNull(obj["evaluatedAtMillis"])
+                ?: DateTimeHelper.parseIsoToMillis(iso)
+                ?: System.currentTimeMillis()
+            val title = (obj["sessionTitle"] as? String)?.trim().orEmpty().ifEmpty { "Sesi Latihan" }
+            val focus = (obj["focusMuscle"] as? String)?.trim().orEmpty().ifEmpty { "Full Body" }
+            val sport = SportType.entries.firstOrNull {
+                it.name.equals((obj["sportType"] as? String)?.trim().orEmpty(), ignoreCase = true)
+            } ?: SportType.WALKING
+            val mode = TodayStatus.entries.firstOrNull {
+                it.name.equals((obj["modeUsed"] as? String)?.trim().orEmpty(), ignoreCase = true)
+            } ?: TodayStatus.FRESH
+            val rating = RpeFeedbackRating.fromStored(obj["rating"] as? String)
+            val durationMin = numberToInt(obj["durationMin"], 15).coerceIn(0, 1440)
+            val notes = (obj["notes"] as? String)?.trim()?.take(300)?.takeIf { it.isNotEmpty() }
+
+            result.add(
+                WorkoutEvaluation(
+                    id = rawId,
+                    evaluatedAtIso = iso,
+                    evaluatedAtMillis = millis,
+                    sessionTitle = title,
+                    focusMuscle = focus,
+                    sportType = sport,
+                    durationMin = durationMin,
+                    modeUsed = mode,
+                    rating = rating,
+                    notes = notes
+                )
+            )
+        }
+        return result.sortedByDescending { it.evaluatedAtMillis }
+    }
+
     private fun numberToInt(value: Any?, defaultValue: Int): Int {
         return numberToIntOrNull(value) ?: defaultValue
     }
@@ -389,6 +499,14 @@ object AppBackupCodec {
         return when (value) {
             is Number -> value.toInt()
             is String -> value.trim().toIntOrNull()
+            else -> null
+        }
+    }
+
+    private fun numberToLongOrNull(value: Any?): Long? {
+        return when (value) {
+            is Number -> value.toLong()
+            is String -> value.trim().toLongOrNull()
             else -> null
         }
     }

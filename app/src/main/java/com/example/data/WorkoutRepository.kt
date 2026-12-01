@@ -12,8 +12,13 @@ import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.example.data.local.WorkoutDatabase
 import com.example.data.local.WorkoutEntityMapper
+import com.example.data.local.WorkoutEvaluationDao
+import com.example.data.local.WorkoutEvaluationMapper
 import com.example.data.local.WorkoutSessionDao
 import com.example.domain.DateTimeHelper
+import com.example.model.AthleteProfile
+import com.example.model.CachedDailyCoachPlan
+import com.example.model.WorkoutEvaluation
 import com.example.model.WorkoutSession
 import com.example.ui.theme.AppThemeMode
 import com.squareup.moshi.Moshi
@@ -46,7 +51,8 @@ data class HealthSyncMetadata(
 
 class WorkoutRepository(
     private val context: Context,
-    private val workoutDao: WorkoutSessionDao = WorkoutDatabase.getInstance(context).workoutSessionDao()
+    private val workoutDao: WorkoutSessionDao = WorkoutDatabase.getInstance(context).workoutSessionDao(),
+    private val evaluationDao: WorkoutEvaluationDao = WorkoutDatabase.getInstance(context).workoutEvaluationDao()
 ) {
 
     private val legacySessionsJsonKey = stringPreferencesKey("workout_sessions_json")
@@ -58,6 +64,8 @@ class WorkoutRepository(
     private val lastHealthSyncMillisKey = longPreferencesKey("health_last_auto_sync_millis")
     private val healthFullHistorySyncedKey = booleanPreferencesKey("health_full_history_synced_v1")
     private val healthChangesTokenKey = stringPreferencesKey("health_changes_token_v1")
+    private val athleteProfileJsonKey = stringPreferencesKey("athlete_profile_json_v1")
+    private val cachedDailyPlanJsonKey = stringPreferencesKey("cached_daily_coach_plan_json_v1")
 
     private val migrationMutex = Mutex()
     @Volatile
@@ -73,6 +81,8 @@ class WorkoutRepository(
     )
     private val sessionListAdapter = moshi.adapter<List<WorkoutSession>>(sessionListType)
         .indent("  ")
+    private val athleteProfileAdapter = moshi.adapter(AthleteProfile::class.java)
+    private val cachedDailyPlanAdapter = moshi.adapter(CachedDailyCoachPlan::class.java)
 
     private val safePreferencesFlow: Flow<Preferences> = context.workoutDataStore.data
         .catch { emit(emptyPreferences()) }
@@ -95,6 +105,79 @@ class WorkoutRepository(
         .map { preferences ->
             preferences[lastHealthSyncMillisKey]?.takeIf { it > 0L }
         }
+
+    val athleteProfileFlow: Flow<AthleteProfile> = safePreferencesFlow
+        .map { preferences ->
+            val raw = preferences[athleteProfileJsonKey]
+            if (raw.isNullOrBlank()) {
+                AthleteProfile()
+            } else {
+                try {
+                    athleteProfileAdapter.fromJson(raw)?.normalized() ?: AthleteProfile()
+                } catch (_: Exception) {
+                    AthleteProfile()
+                }
+            }
+        }
+
+    val recentEvaluationsFlow: Flow<List<WorkoutEvaluation>> =
+        evaluationDao.observeRecentEvaluations(limit = 5).map { list ->
+            list.map { WorkoutEvaluationMapper.toDomain(it) }
+        }
+
+    suspend fun getAthleteProfileOnce(): AthleteProfile = athleteProfileFlow.first()
+
+    suspend fun saveAthleteProfile(profile: AthleteProfile) {
+        val clean = profile.normalized()
+        context.workoutDataStore.edit { prefs ->
+            prefs[athleteProfileJsonKey] = athleteProfileAdapter.toJson(clean)
+        }
+    }
+
+    suspend fun getCachedDailyCoachPlan(): CachedDailyCoachPlan? {
+        val raw = safePreferencesFlow.first()[cachedDailyPlanJsonKey] ?: return null
+        return try {
+            cachedDailyPlanAdapter.fromJson(raw)
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    suspend fun saveCachedDailyCoachPlan(cached: CachedDailyCoachPlan) {
+        context.workoutDataStore.edit { prefs ->
+            prefs[cachedDailyPlanJsonKey] = cachedDailyPlanAdapter.toJson(cached)
+        }
+    }
+
+    suspend fun clearCachedDailyCoachPlan() {
+        context.workoutDataStore.edit { prefs ->
+            prefs.remove(cachedDailyPlanJsonKey)
+        }
+    }
+
+    suspend fun addWorkoutEvaluation(evaluation: WorkoutEvaluation) {
+        evaluationDao.upsertEvaluation(WorkoutEvaluationMapper.toEntity(evaluation))
+    }
+
+    suspend fun getRecentEvaluationsOnce(limit: Int = 5): List<WorkoutEvaluation> {
+        return evaluationDao.getRecentEvaluationsOnce(limit).map {
+            WorkoutEvaluationMapper.toDomain(it)
+        }
+    }
+
+    suspend fun getAllEvaluationsOnce(): List<WorkoutEvaluation> {
+        return evaluationDao.getAllEvaluationsOnce().map {
+            WorkoutEvaluationMapper.toDomain(it)
+        }
+    }
+
+    suspend fun replaceAllEvaluations(evaluations: List<WorkoutEvaluation>) {
+        evaluationDao.deleteAll()
+        if (evaluations.isEmpty()) return
+        evaluationDao.upsertAll(
+            evaluations.distinctBy { it.id }.map { WorkoutEvaluationMapper.toEntity(it) }
+        )
+    }
 
     suspend fun getHealthSyncMetadata(): HealthSyncMetadata {
         val prefs = safePreferencesFlow.first()

@@ -6,8 +6,8 @@ import androidx.lifecycle.viewModelScope
 import com.example.AiCoachService
 import com.example.AiProvider
 import com.example.BuildConfig
-import com.example.DailySuggestionsResult
 import com.example.ReminderScheduler
+import com.example.UnifiedDailyPlanResult
 import com.example.WeeklyReviewResult
 import com.example.data.AppBackupCodec
 import com.example.data.AppBackupSnapshot
@@ -16,18 +16,25 @@ import com.example.data.GeminiApiKeyStore
 import com.example.data.ReminderSettings
 import com.example.data.WorkoutRepository
 import com.example.domain.CoachingEngine
+import com.example.domain.DailyPlanEnforcer
 import com.example.domain.DateTimeHelper
 import com.example.domain.GreetingPeriod
 import com.example.health.HealthConnectAvailability
 import com.example.health.HealthConnectManager
 import com.example.model.ActiveWorkoutState
+import com.example.model.AthleteProfile
+import com.example.model.CachedDailyCoachPlan
+import com.example.model.DailyCoachPlan
 import com.example.model.DailyRecommendation
 import com.example.model.DumbbellItem
+import com.example.model.ModeWorkoutProgram
+import com.example.model.RpeFeedbackRating
 import com.example.model.SessionSource
 import com.example.model.SportType
 import com.example.model.SuggestionOption
 import com.example.model.TodayStatus
 import com.example.model.WeeklyRhythmSummary
+import com.example.model.WorkoutEvaluation
 import com.example.model.WorkoutSession
 import com.example.ui.theme.AppThemeMode
 import com.google.firebase.firestore.FirebaseFirestoreException
@@ -37,6 +44,7 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
@@ -74,6 +82,9 @@ data class CoachUiState(
         sessions = emptyList(),
         todayStatus = TodayStatus.FRESH
     ),
+    val dailyCoachPlan: DailyCoachPlan = CoachingEngine.generateUnifiedDailyPlan(emptyList()),
+    val athleteProfile: AthleteProfile = AthleteProfile(),
+    val recentEvaluations: List<WorkoutEvaluation> = emptyList(),
     val themeMode: AppThemeMode = AppThemeMode.WARM_CREAM,
     val reminderSettings: ReminderSettings = ReminderSettings(),
     val userDisplayName: String? = null,
@@ -118,9 +129,13 @@ class CoachViewModel(
     private val selectedAiProvider = MutableStateFlow(geminiApiKeyStore.getSelectedProvider())
     private val activeAiApiKey = MutableStateFlow(geminiApiKeyStore.getApiKey(selectedAiProvider.value))
     private val groqModelName = MutableStateFlow(geminiApiKeyStore.getGroqModel())
-    private val aiRecommendationsCache = MutableStateFlow<Map<TodayStatus, DailyRecommendation>>(emptyMap())
+    private val cachedUnifiedPlan = MutableStateFlow<CachedDailyCoachPlan?>(null)
     private val isLoadingAiSuggestions = MutableStateFlow(false)
     private val weeklyReviewState = MutableStateFlow<WeeklyReviewUiState>(WeeklyReviewUiState.Idle)
+    @Volatile
+    private var lastAutoRequestedCacheKey: String? = null
+    @Volatile
+    private var diskCacheHydrated: Boolean = false
 
     // In Cloud Mode: observes Firestore with two-tier Flow error handling.
     // In Local Mode (when google-services.json is absent): observes DataStore sessions directly.
@@ -190,11 +205,25 @@ class CoachViewModel(
         SyncUiFlags(cloudSyncing, hcSyncing, hcMessage, lastHcSyncMillis)
     }
 
+    private data class ProfileAndFeedback(
+        val athleteProfile: AthleteProfile,
+        val recentEvaluations: List<WorkoutEvaluation>,
+        val reminderSettings: ReminderSettings
+    )
+
+    private val profileAndFeedbackFlow = combine(
+        localRepository.athleteProfileFlow,
+        localRepository.recentEvaluationsFlow,
+        localRepository.reminderSettingsFlow
+    ) { profile, evals, reminder ->
+        ProfileAndFeedback(profile, evals, reminder)
+    }
+
     private data class AiUiSnapshot(
         val provider: AiProvider,
         val apiKey: String,
         val groqModel: String,
-        val cachedMap: Map<TodayStatus, DailyRecommendation>,
+        val cachedPlan: CachedDailyCoachPlan?,
         val isLoadingSuggestions: Boolean,
         val weeklyReview: WeeklyReviewUiState
     )
@@ -209,11 +238,11 @@ class CoachViewModel(
 
     private val aiStateFlow = combine(
         aiConfigFlow,
-        aiRecommendationsCache,
+        cachedUnifiedPlan,
         isLoadingAiSuggestions,
         weeklyReviewState
-    ) { (provider, key, model), cache, loadingAi, review ->
-        AiUiSnapshot(provider, key, model, cache, loadingAi, review)
+    ) { (provider, key, model), cachedPlan, loadingAi, review ->
+        AiUiSnapshot(provider, key, model, cachedPlan, loadingAi, review)
     }
 
     private val overlayFlow = combine(
@@ -226,10 +255,10 @@ class CoachViewModel(
 
     val uiState: StateFlow<CoachUiState> = combine(
         baseFlow,
-        localRepository.reminderSettingsFlow,
+        profileAndFeedbackFlow,
         syncFlagsFlow,
         overlayFlow
-    ) { (streamState, status, themeMode), reminderSettings, syncFlags, (message, liveWorkout, aiSnapshot) ->
+    ) { (streamState, status, themeMode), profileFeedback, syncFlags, (message, liveWorkout, aiSnapshot) ->
         val nowMillis = System.currentTimeMillis()
         val sessions = when (streamState) {
             is CloudSessionsStreamState.Success -> streamState.sessions
@@ -243,12 +272,31 @@ class CoachViewModel(
         }
         val cloudError = (streamState as? CloudSessionsStreamState.Error)?.message
 
-        val localRec = CoachingEngine.generateDailyRecommendation(sessions, status, nowMillis)
-        val effectiveRecommendation = if (aiSnapshot.apiKey.isNotBlank()) {
-            aiSnapshot.cachedMap[status] ?: localRec
+        val todayDateKey = DateTimeHelper.toLocalDateKey(nowMillis)
+        val expectedCacheKey = DailyPlanEnforcer.computeCacheKey(
+            dateKey = todayDateKey,
+            sessions = sessions,
+            athleteProfile = profileFeedback.athleteProfile,
+            recentEvaluations = profileFeedback.recentEvaluations
+        )
+        val localUnifiedPlan = CoachingEngine.generateUnifiedDailyPlan(
+            sessions = sessions,
+            athleteProfile = profileFeedback.athleteProfile,
+            recentEvaluations = profileFeedback.recentEvaluations,
+            nowMillis = nowMillis
+        )
+        val effectiveUnifiedPlan = if (
+            aiSnapshot.apiKey.isNotBlank() &&
+            aiSnapshot.cachedPlan != null &&
+            aiSnapshot.cachedPlan.cacheKey == expectedCacheKey &&
+            aiSnapshot.cachedPlan.dateKey == todayDateKey
+        ) {
+            aiSnapshot.cachedPlan.plan
         } else {
-            localRec
+            localUnifiedPlan
         }
+
+        val localRec = CoachingEngine.generateDailyRecommendation(sessions, status, nowMillis)
 
         CoachUiState(
             greetingPeriod = DateTimeHelper.getGreetingPeriod(nowMillis),
@@ -256,9 +304,12 @@ class CoachViewModel(
             allSessions = sessions,
             recentSessions = sessions.take(5),
             weeklyRhythm = CoachingEngine.computeWeeklyRhythm(sessions, nowMillis),
-            recommendation = effectiveRecommendation,
+            recommendation = localRec,
+            dailyCoachPlan = effectiveUnifiedPlan,
+            athleteProfile = profileFeedback.athleteProfile,
+            recentEvaluations = profileFeedback.recentEvaluations,
             themeMode = themeMode,
-            reminderSettings = reminderSettings,
+            reminderSettings = profileFeedback.reminderSettings,
             userDisplayName = userDisplayName,
             userEmail = userEmail,
             isCloudSyncEnabled = isCloudMode,
@@ -294,7 +345,78 @@ class CoachViewModel(
             initializeCloudAccountAndMigrate()
             observeCloudThemePreference()
         }
+        hydrateCachedPlanAndObserveAutoFetch()
     }
+
+    private fun hydrateCachedPlanAndObserveAutoFetch() {
+        viewModelScope.launch {
+            cachedUnifiedPlan.value = localRepository.getCachedDailyCoachPlan()
+            diskCacheHydrated = true
+
+            combine(
+                cloudSessionsState,
+                localRepository.athleteProfileFlow,
+                localRepository.recentEvaluationsFlow,
+                aiConfigFlow
+            ) { streamState, profile, evals, (provider, apiKey, model) ->
+                val ready = streamState is CloudSessionsStreamState.Success
+                val sessions = (streamState as? CloudSessionsStreamState.Success)?.sessions.orEmpty()
+                val dateKey = DateTimeHelper.toLocalDateKey(System.currentTimeMillis())
+                val cacheKey = DailyPlanEnforcer.computeCacheKey(dateKey, sessions, profile, evals)
+                AutoFetchTrigger(
+                    ready = ready,
+                    cacheKey = cacheKey,
+                    dateKey = dateKey,
+                    sessions = sessions,
+                    profile = profile,
+                    evals = evals,
+                    provider = provider,
+                    apiKey = apiKey.trim(),
+                    groqModel = model
+                )
+            }
+                .distinctUntilChanged { old, new ->
+                    old.ready == new.ready &&
+                        old.cacheKey == new.cacheKey &&
+                        old.provider == new.provider &&
+                        old.apiKey == new.apiKey &&
+                        old.groqModel == new.groqModel
+                }
+                .collect { trigger ->
+                    if (!trigger.ready || trigger.apiKey.isEmpty()) return@collect
+                    val currentCache = cachedUnifiedPlan.value
+                    val cacheHit = currentCache != null &&
+                        currentCache.cacheKey == trigger.cacheKey &&
+                        currentCache.dateKey == trigger.dateKey
+                    if (!cacheHit && lastAutoRequestedCacheKey != trigger.cacheKey) {
+                        lastAutoRequestedCacheKey = trigger.cacheKey
+                        fetchUnifiedAiPlanInternal(
+                            provider = trigger.provider,
+                            apiKey = trigger.apiKey,
+                            groqModel = trigger.groqModel,
+                            sessions = trigger.sessions,
+                            athleteProfile = trigger.profile,
+                            recentEvaluations = trigger.evals,
+                            cacheKey = trigger.cacheKey,
+                            dateKey = trigger.dateKey,
+                            explicitTrigger = false
+                        )
+                    }
+                }
+        }
+    }
+
+    private data class AutoFetchTrigger(
+        val ready: Boolean,
+        val cacheKey: String,
+        val dateKey: String,
+        val sessions: List<WorkoutSession>,
+        val profile: AthleteProfile,
+        val evals: List<WorkoutEvaluation>,
+        val provider: AiProvider,
+        val apiKey: String,
+        val groqModel: String
+    )
 
     private fun initializeCloudAccountAndMigrate() {
         val repo = firebaseRepository ?: return
@@ -353,12 +475,116 @@ class CoachViewModel(
         }
     }
 
+    /**
+     * Berpindah mode (`Senggang & Fit`, `Waktu Mepet`, `Agak Capek`) secara instan
+     * dari 1 keputusan harian yang sama TANPA memanggil ulang AI.
+     */
     fun selectTodayStatus(status: TodayStatus) {
         selectedStatus.value = status
-        // Auto-fetch AI suggestion once per status if API Key is configured and not yet cached
-        if (activeAiApiKey.value.isNotBlank() && aiRecommendationsCache.value[status] == null) {
-            refreshAiSuggestions(targetStatus = status, explicitTrigger = false)
+    }
+
+    fun saveAthleteProfile(profile: AthleteProfile) {
+        viewModelScope.launch {
+            val clean = profile.normalized()
+            localRepository.saveAthleteProfile(clean)
+            invalidateDailyPlanCache()
+            snackbarMessage.value = "Profil Atlet tersimpan! Program latihan otomatis disesuaikan."
         }
+    }
+
+    fun startWorkoutFromProgram(
+        program: ModeWorkoutProgram,
+        modeUsed: TodayStatus,
+        nowEpochMs: Long = System.currentTimeMillis()
+    ) {
+        val option = program.toSuggestionOption(
+            badge = modeUsed.label,
+            defaultRpe = when (modeUsed) {
+                TodayStatus.FRESH -> 6
+                TodayStatus.BUSY -> 5
+                TodayStatus.TIRED -> 3
+            }
+        )
+        startWorkoutFromSuggestion(
+            option = option,
+            isIdeal = modeUsed == TodayStatus.FRESH,
+            nowEpochMs = nowEpochMs
+        )
+    }
+
+    fun submitPostWorkoutEvaluation(
+        program: ModeWorkoutProgram,
+        modeUsed: TodayStatus,
+        rating: RpeFeedbackRating,
+        notes: String?
+    ) {
+        viewModelScope.launch {
+            val nowMillis = System.currentTimeMillis()
+            val nowIso = DateTimeHelper.formatNowIso(nowMillis)
+            val cleanNotes = notes?.trim()?.take(250)?.takeIf { it.isNotEmpty() }
+
+            val evaluation = WorkoutEvaluation(
+                id = UUID.randomUUID().toString(),
+                evaluatedAtIso = nowIso,
+                evaluatedAtMillis = nowMillis,
+                sessionTitle = program.judulSesi,
+                focusMuscle = program.fokusOtot,
+                sportType = program.sportType,
+                durationMin = program.estimasiMenit.coerceAtLeast(0),
+                modeUsed = modeUsed,
+                rating = rating,
+                notes = cleanNotes
+            )
+            localRepository.addWorkoutEvaluation(evaluation)
+
+            // Also record session into workout history so weekly rhythm & AI history stay in sync
+            val loggedDuration = if (program.estimasiMenit > 0) program.estimasiMenit else 10
+            val sessionNote = buildString {
+                append("${modeUsed.label}: ${program.judulSesi} • Evaluasi: ${rating.label}")
+                if (cleanNotes != null) append(" — $cleanNotes")
+            }.take(500)
+            val dumbbellItems = program.toSuggestionOption(modeUsed.label, rating.mappedRpe)
+                .suggestedDumbbellItems
+            val session = WorkoutSession(
+                id = UUID.randomUUID().toString(),
+                externalId = null,
+                sportType = program.sportType,
+                source = SessionSource.MANUAL,
+                startedAtIso = nowIso,
+                durationMin = loggedDuration.coerceIn(1, 1440),
+                distanceKm = null,
+                avgHr = null,
+                rpe = rating.mappedRpe.coerceIn(1, 10),
+                notes = sessionNote,
+                dumbbellItems = dumbbellItems
+            )
+
+            val repo = firebaseRepository
+            val uid = currentUserId
+            if (repo != null && !uid.isNullOrBlank()) {
+                repo.createWorkoutSession(uid, session)
+            } else {
+                localRepository.addSession(session)
+            }
+
+            invalidateDailyPlanCache()
+            snackbarMessage.value = when (rating) {
+                RpeFeedbackRating.HAS_PAIN ->
+                    "Evaluasi tersimpan (Ada Nyeri). Coach akan memprioritaskan pemulihan di sesi berikutnya."
+                RpeFeedbackRating.TOO_HARD ->
+                    "Evaluasi tersimpan (Berat Banget). Beban sesi berikutnya akan disesuaikan lebih ramah."
+                RpeFeedbackRating.TOO_LIGHT ->
+                    "Mantap! Evaluasi tersimpan (Terlalu Ringan) — siap progressive overload bertahap!"
+                RpeFeedbackRating.JUST_RIGHT ->
+                    "Keren! Sesi selesai & evaluasi (Pas) tersimpan untuk acuan AI Coach."
+            }
+        }
+    }
+
+    private suspend fun invalidateDailyPlanCache() {
+        cachedUnifiedPlan.value = null
+        lastAutoRequestedCacheKey = null
+        localRepository.clearCachedDailyCoachPlan()
     }
 
     fun selectAiProvider(provider: AiProvider) {
@@ -367,10 +593,9 @@ class CoachViewModel(
         selectedAiProvider.value = provider
         val storedKey = geminiApiKeyStore.getApiKey(provider)
         activeAiApiKey.value = storedKey
-        aiRecommendationsCache.value = emptyMap()
+        viewModelScope.launch { invalidateDailyPlanCache() }
         if (storedKey.isNotBlank()) {
             snackbarMessage.value = "Penyedia AI dialihkan ke ${provider.displayName} ✨"
-            refreshAiSuggestions(targetStatus = selectedStatus.value, explicitTrigger = false)
         } else {
             snackbarMessage.value = "Penyedia AI: ${provider.displayName}. Masukkan API Key untuk mengaktifkan."
         }
@@ -379,11 +604,8 @@ class CoachViewModel(
     fun saveGroqModel(rawModel: String) {
         val savedModel = geminiApiKeyStore.saveGroqModel(rawModel)
         groqModelName.value = savedModel
-        aiRecommendationsCache.value = emptyMap()
+        viewModelScope.launch { invalidateDailyPlanCache() }
         snackbarMessage.value = "Model Groq aktif disetel ke $savedModel"
-        if (selectedAiProvider.value == AiProvider.GROQ && activeAiApiKey.value.isNotBlank()) {
-            refreshAiSuggestions(targetStatus = selectedStatus.value, explicitTrigger = false)
-        }
     }
 
     fun saveAiApiKey(provider: AiProvider, rawKey: String, rawGroqModel: String? = null) {
@@ -401,7 +623,7 @@ class CoachViewModel(
             val savedModel = geminiApiKeyStore.saveGroqModel(rawGroqModel)
             groqModelName.value = savedModel
         }
-        aiRecommendationsCache.value = emptyMap()
+        viewModelScope.launch { invalidateDailyPlanCache() }
         if (cleaned.isNotEmpty()) {
             val autoRoutedNote = if (effectiveProvider != provider) {
                 " (otomatis terdeteksi sebagai Groq)"
@@ -414,7 +636,6 @@ class CoachViewModel(
                 ""
             }
             snackbarMessage.value = "API Key ${effectiveProvider.displayName} tersimpan$autoRoutedNote$modelSuffix — AI Aktif ✨"
-            refreshAiSuggestions(targetStatus = selectedStatus.value, explicitTrigger = false)
         } else {
             snackbarMessage.value = "API Key ${effectiveProvider.displayName} dihapus — kembali ke Mode Offline (Aturan Lokal)."
         }
@@ -437,34 +658,76 @@ class CoachViewModel(
             }
             return
         }
-        val activeGroqModel = groqModelName.value
+        val state = uiState.value
+        val nowMillis = System.currentTimeMillis()
+        val dateKey = DateTimeHelper.toLocalDateKey(nowMillis)
+        val cacheKey = DailyPlanEnforcer.computeCacheKey(
+            dateKey = dateKey,
+            sessions = state.allSessions,
+            athleteProfile = state.athleteProfile,
+            recentEvaluations = state.recentEvaluations
+        )
+        lastAutoRequestedCacheKey = cacheKey
         viewModelScope.launch {
-            isLoadingAiSuggestions.value = true
-            try {
-                when (
-                    val result = AiCoachService.generateDailySuggestionsDetailed(
-                        provider = provider,
-                        apiKey = key,
-                        sessions = uiState.value.allSessions,
-                        energyState = targetStatus,
-                        groqModel = activeGroqModel,
-                        onGroqModelAutoUpdated = { updated -> handleAutoUpdatedGroqModel(updated) }
+            fetchUnifiedAiPlanInternal(
+                provider = provider,
+                apiKey = key,
+                groqModel = groqModelName.value,
+                sessions = state.allSessions,
+                athleteProfile = state.athleteProfile,
+                recentEvaluations = state.recentEvaluations,
+                cacheKey = cacheKey,
+                dateKey = dateKey,
+                explicitTrigger = explicitTrigger
+            )
+        }
+    }
+
+    private suspend fun fetchUnifiedAiPlanInternal(
+        provider: AiProvider,
+        apiKey: String,
+        groqModel: String,
+        sessions: List<WorkoutSession>,
+        athleteProfile: AthleteProfile,
+        recentEvaluations: List<WorkoutEvaluation>,
+        cacheKey: String,
+        dateKey: String,
+        explicitTrigger: Boolean
+    ) {
+        if (isLoadingAiSuggestions.value) return
+        isLoadingAiSuggestions.value = true
+        try {
+            when (
+                val result = AiCoachService.generateUnifiedDailyPlanDetailed(
+                    provider = provider,
+                    apiKey = apiKey,
+                    sessions = sessions,
+                    athleteProfile = athleteProfile,
+                    recentEvaluations = recentEvaluations,
+                    groqModel = groqModel,
+                    onGroqModelAutoUpdated = { updated -> handleAutoUpdatedGroqModel(updated) }
+                )
+            ) {
+                is UnifiedDailyPlanResult.Success -> {
+                    val cached = CachedDailyCoachPlan(
+                        cacheKey = cacheKey,
+                        dateKey = dateKey,
+                        plan = result.plan
                     )
-                ) {
-                    is DailySuggestionsResult.Success -> {
-                        aiRecommendationsCache.value =
-                            aiRecommendationsCache.value + (targetStatus to result.recommendation)
-                    }
-                    is DailySuggestionsResult.FallbackToLocal -> {
-                        // Tampilkan pesan error singkat dari server di UI sebelum/saat fallback ke CoachingEngine lokal
-                        if (result.friendlyMessage.isNotBlank()) {
-                            snackbarMessage.value = result.friendlyMessage
-                        }
+                    cachedUnifiedPlan.value = cached
+                    localRepository.saveCachedDailyCoachPlan(cached)
+                    if (explicitTrigger) {
+                        snackbarMessage.value = "Program harian 3 mode & rencana mingguan diperbarui AI ✨"
                     }
                 }
-            } finally {
-                isLoadingAiSuggestions.value = false
+                is UnifiedDailyPlanResult.FallbackToLocal -> {
+                    if (result.friendlyMessage.isNotBlank()) {
+                        snackbarMessage.value = result.friendlyMessage
+                    }
+                }
             }
+        } finally {
+            isLoadingAiSuggestions.value = false
         }
     }
 
@@ -480,15 +743,18 @@ class CoachViewModel(
             geminiApiKeyStore.saveSelectedProvider(provider)
         }
         val activeGroqModel = groqModelName.value
+        val state = uiState.value
         viewModelScope.launch {
             weeklyReviewState.value = WeeklyReviewUiState.Loading
             when (
                 val result = AiCoachService.generateWeeklyReview(
                     provider = provider,
                     apiKey = key,
-                    sessions = uiState.value.allSessions,
+                    sessions = state.allSessions,
                     groqModel = activeGroqModel,
-                    onGroqModelAutoUpdated = { updated -> handleAutoUpdatedGroqModel(updated) }
+                    onGroqModelAutoUpdated = { updated -> handleAutoUpdatedGroqModel(updated) },
+                    athleteProfile = state.athleteProfile,
+                    recentEvaluations = state.recentEvaluations
                 )
             ) {
                 is WeeklyReviewResult.Success -> {
@@ -738,7 +1004,7 @@ class CoachViewModel(
                             onSuccess = { cloudNewCount ->
                                 val effectiveNew = maxOf(localNewCount, cloudNewCount)
                                 if (effectiveNew > 0) {
-                                    aiRecommendationsCache.value = emptyMap()
+                                    invalidateDailyPlanCache()
                                 }
                                 val msg = when {
                                     effectiveNew > 0 ->
@@ -762,7 +1028,7 @@ class CoachViewModel(
                         )
                     } else {
                         if (localNewCount > 0) {
-                            aiRecommendationsCache.value = emptyMap()
+                            invalidateDailyPlanCache()
                         }
                         val msg = when {
                             localNewCount > 0 ->
@@ -1144,7 +1410,9 @@ class CoachViewModel(
             selectedAiProvider = state.aiProvider,
             todayStatus = state.todayStatus,
             displayName = userDisplayName,
-            appVersion = BuildConfig.VERSION_NAME
+            appVersion = BuildConfig.VERSION_NAME,
+            athleteProfile = state.athleteProfile,
+            workoutEvaluations = state.recentEvaluations
         )
         return AppBackupCodec.encodeToJson(snapshot)
     }
@@ -1155,8 +1423,8 @@ class CoachViewModel(
 
     /**
      * Menimpa data lama dengan isi [snapshot] backup yang sudah divalidasi, memulihkan
-     * preferensi (tema, pengingat harian, pilihan penyedia AI tanpa menyentuh API Key),
-     * dan langsung menyegarkan UI.
+     * profil atlet, evaluasi RPE, dan preferensi (tema, pengingat harian, pilihan penyedia AI
+     * tanpa menyentuh API Key), lalu menyegarkan UI.
      */
     fun restoreFromBackup(
         snapshot: AppBackupSnapshot,
@@ -1194,6 +1462,13 @@ class CoachViewModel(
                     localRepository.replaceAllSessions(snapshot.workoutSessions)
                 }
 
+                if (snapshot.hasAthleteProfileSection) {
+                    localRepository.saveAthleteProfile(snapshot.athleteProfile)
+                }
+                if (snapshot.workoutEvaluations.isNotEmpty()) {
+                    localRepository.replaceAllEvaluations(snapshot.workoutEvaluations)
+                }
+
                 if (snapshot.hasPreferencesSection) {
                     val prefs = snapshot.preferences
                     localRepository.setThemeMode(prefs.themeMode)
@@ -1225,8 +1500,9 @@ class CoachViewModel(
                 }
 
                 // Segarkan rekomendasi & ritme mingguan dari data yang baru dipulihkan
-                aiRecommendationsCache.value = emptyMap()
-                val msg = "Data berhasil dipulihkan (${snapshot.workoutSessions.size} sesi latihan)!"
+                invalidateDailyPlanCache()
+                val profileSuffix = if (snapshot.hasAthleteProfileSection) " & Profil Atlet" else ""
+                val msg = "Data berhasil dipulihkan (${snapshot.workoutSessions.size} sesi latihan$profileSuffix)!"
                 snackbarMessage.value = msg
                 onComplete(true, msg)
             } catch (e: Exception) {

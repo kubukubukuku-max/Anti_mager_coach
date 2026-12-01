@@ -2,9 +2,15 @@ package com.example
 
 import com.example.domain.CoachingEngine
 import com.example.domain.DateTimeHelper
+import com.example.model.AthleteGoal
+import com.example.model.AthleteProfile
+import com.example.model.EquipmentOption
+import com.example.model.FitnessLevel
+import com.example.model.RpeFeedbackRating
 import com.example.model.SessionSource
 import com.example.model.SportType
 import com.example.model.TodayStatus
+import com.example.model.WorkoutEvaluation
 import com.example.model.WorkoutSession
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
@@ -35,7 +41,7 @@ class AiCoachServiceTest {
         assertEquals("openai/gpt-oss-120b", AiCoachService.GROQ_FALLBACK_MODEL_NAME)
         assertEquals("openai/gpt-oss-20b", AiProvider.GROQ.modelSummary)
         assertEquals("gemini-3.8-flash", AiProvider.GEMINI.modelSummary)
-        assertEquals(2048, AiCoachService.GROQ_MAX_TOKENS)
+        assertEquals(4096, AiCoachService.GROQ_MAX_TOKENS)
     }
 
     @Test
@@ -171,14 +177,14 @@ class AiCoachServiceTest {
     }
 
     @Test
-    fun buildGroqRequestJsonUsesMaxTokens2048AndOmitsResponseFormat() {
+    fun buildGroqRequestJsonUsesMaxTokens4096AndOmitsResponseFormat() {
         val body = AiCoachService.buildGroqRequestJson(
             model = "openai/gpt-oss-20b",
             systemPrompt = "System prompt",
             userPrompt = "User prompt"
         )
         assertTrue(body.contains("\"model\":\"openai/gpt-oss-20b\""))
-        assertTrue(body.contains("\"max_tokens\":2048"))
+        assertTrue(body.contains("\"max_tokens\":4096"))
         assertFalse(body.contains("response_format"))
 
         val backupBody = AiCoachService.buildGroqRequestJson(
@@ -187,7 +193,7 @@ class AiCoachServiceTest {
             userPrompt = "User prompt"
         )
         assertTrue(backupBody.contains("\"model\":\"openai/gpt-oss-120b\""))
-        assertTrue(backupBody.contains("\"max_tokens\":2048"))
+        assertTrue(backupBody.contains("\"max_tokens\":4096"))
         assertFalse(backupBody.contains("response_format"))
     }
 
@@ -449,5 +455,59 @@ class AiCoachServiceTest {
             "404 page not found",
             AiCoachService.extractServerErrorMessage("<html><body>404 page not found</body></html>")
         )
+    }
+
+    @Test
+    fun unifiedDailyAndWeeklyPromptsIncludeAthleteProfileAndRecentEvaluations() {
+        val nowMillis = 1_750_000_000_000L
+        val profile = AthleteProfile(
+            primaryGoal = AthleteGoal.MUSCLE_GAIN,
+            fitnessLevel = FitnessLevel.INTERMEDIATE,
+            weeklyFrequencyDays = 4,
+            availableEquipment = listOf(EquipmentOption.DUMBBELL, EquipmentOption.PULL_UP_BAR),
+            bodyConditionNotes = "lutut kanan sensitif"
+        )
+        val evaluation = WorkoutEvaluation(
+            id = "eval-1",
+            evaluatedAtIso = DateTimeHelper.formatNowIso(nowMillis - 86_400_000L),
+            evaluatedAtMillis = nowMillis - 86_400_000L,
+            sessionTitle = "Upper Body Push",
+            focusMuscle = "Dada & Bahu",
+            sportType = SportType.DUMBBELL,
+            durationMin = 35,
+            modeUsed = TodayStatus.FRESH,
+            rating = RpeFeedbackRating.TOO_HARD,
+            notes = "Bahu agak pegal di set terakhir"
+        )
+
+        val unifiedPrompt = AiCoachService.buildUnifiedDailyUserPrompt(
+            sessions = emptyList(),
+            athleteProfile = profile,
+            recentEvaluations = listOf(evaluation),
+            nowMillis = nowMillis
+        )
+        assertTrue(unifiedPrompt.contains("Tambah Massa Otot"))
+        assertTrue(unifiedPrompt.contains("Menengah"))
+        assertTrue(unifiedPrompt.contains("4 hari/minggu"))
+        assertTrue(unifiedPrompt.contains("Dumbbell"))
+        assertTrue(unifiedPrompt.contains("Pull-up Bar"))
+        assertTrue(unifiedPrompt.contains("lutut kanan sensitif"))
+        assertTrue(unifiedPrompt.contains("Berat Banget"))
+        assertTrue(unifiedPrompt.contains("Bahu agak pegal di set terakhir"))
+        assertTrue(unifiedPrompt.contains("\"readinessStatus\""))
+        assertTrue(unifiedPrompt.contains("\"senggang\""))
+        assertTrue(unifiedPrompt.contains("\"waktuMepet\""))
+        assertTrue(unifiedPrompt.contains("\"agakCapek\""))
+        assertTrue(unifiedPrompt.contains("\"rencanaMingguan\""))
+
+        val weeklyPrompt = AiCoachService.buildWeeklyUserPrompt(
+            sessions = emptyList(),
+            athleteProfile = profile,
+            recentEvaluations = listOf(evaluation),
+            nowMillis = nowMillis
+        )
+        assertTrue(weeklyPrompt.contains("Tambah Massa Otot"))
+        assertTrue(weeklyPrompt.contains("lutut kanan sensitif"))
+        assertTrue(weeklyPrompt.contains("Berat Banget"))
     }
 }
