@@ -110,7 +110,8 @@ data class WeeklyRhythmSummary(
     val strengthSessionCount: Int,
     val cardioSessionCount: Int,
     val weekDays: List<DayRhythmIndicator>,
-    val last7Days: List<DayRhythmIndicator> = weekDays
+    val last7Days: List<DayRhythmIndicator> = weekDays,
+    val smartStreakDays: Int = 0
 ) {
     val peakDayMinutes: Int
         get() = last7Days.maxOfOrNull { it.totalMinutes }

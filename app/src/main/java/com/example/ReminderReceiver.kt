@@ -8,14 +8,60 @@ import android.content.Intent
 import android.os.Handler
 import android.os.Looper
 import android.widget.Toast
+import com.example.data.WorkoutRepository
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 import java.util.Calendar
 
 /**
- * Receives scheduled daily reminder alarms and immediately displays the heads-up workout notification.
+ * Receives scheduled daily reminder alarms (schedule-aware via [AthleteProfile]) and
+ * device boot broadcasts to restore daily reminders automatically after reboot.
  */
 class ReminderReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent?) {
-        NotificationHelper.showWorkoutNotification(context)
+        val appContext = context.applicationContext
+        val action = intent?.action
+        val pendingResult = goAsync()
+
+        CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
+            try {
+                val repository = WorkoutRepository(appContext)
+                when (action) {
+                    Intent.ACTION_BOOT_COMPLETED,
+                    Intent.ACTION_LOCKED_BOOT_COMPLETED,
+                    Intent.ACTION_MY_PACKAGE_REPLACED -> {
+                        val settings = repository.reminderSettingsFlow.first()
+                        if (settings.enabled) {
+                            ReminderScheduler(appContext).scheduleDailyReminder(
+                                hour = settings.hour,
+                                minute = settings.minute
+                            )
+                        }
+                    }
+                    else -> {
+                        val profile = repository.getAthleteProfileOnce()
+                        val copy = NotificationHelper.resolveDailyReminderCopy(profile)
+                        NotificationHelper.showWorkoutNotification(
+                            context = appContext,
+                            title = copy.title,
+                            body = copy.body
+                        )
+                    }
+                }
+            } catch (_: Exception) {
+                if (action != Intent.ACTION_BOOT_COMPLETED &&
+                    action != Intent.ACTION_LOCKED_BOOT_COMPLETED &&
+                    action != Intent.ACTION_MY_PACKAGE_REPLACED
+                ) {
+                    NotificationHelper.showWorkoutNotification(appContext)
+                }
+            } finally {
+                pendingResult.finish()
+            }
+        }
     }
 }
 

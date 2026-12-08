@@ -127,7 +127,9 @@ object AppUpdateManager {
             try {
                 val downloadResult = UpdateChecker.downloadApkToCache(
                     context = appContext,
-                    apkUrl = update.apkUrl
+                    apkUrl = update.apkUrl,
+                    expectedChecksumUrl = update.checksumUrl,
+                    expectedApkFileName = update.apkUrl.substringAfterLast('/').substringBefore('?')
                 ) { percent, downloadedBytes, totalBytes ->
                     if (_dialogState.value is AppUpdateDialogState.Downloading) {
                         _dialogState.value = AppUpdateDialogState.Downloading(

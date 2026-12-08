@@ -11,6 +11,7 @@ import com.example.UnifiedDailyPlanResult
 import com.example.WeeklyReviewResult
 import com.example.data.AppBackupCodec
 import com.example.data.AppBackupSnapshot
+import com.example.data.BackupImportMode
 import com.example.data.FirebaseRepository
 import com.example.data.GeminiApiKeyStore
 import com.example.data.ReminderSettings
@@ -21,6 +22,7 @@ import com.example.domain.DateTimeHelper
 import com.example.domain.GreetingPeriod
 import com.example.health.HealthConnectAvailability
 import com.example.health.HealthConnectManager
+import com.example.health.HealthRecoverySummary
 import com.example.model.ActiveWorkoutState
 import com.example.model.AthleteProfile
 import com.example.model.CachedDailyCoachPlan
@@ -95,6 +97,8 @@ data class CoachUiState(
     val isSyncingHealthConnect: Boolean = false,
     val healthConnectStatusMessage: String? = null,
     val lastHealthAutoSyncMillis: Long? = null,
+    val healthConnectWriteBackEnabled: Boolean = false,
+    val healthRecoverySummary: HealthRecoverySummary? = null,
     val snackbarMessage: String? = null,
     val activeWorkout: ActiveWorkoutState? = null,
     val aiProvider: AiProvider = AiProvider.GROQ,
@@ -124,6 +128,7 @@ class CoachViewModel(
     private val isSyncingCloud = MutableStateFlow(false)
     private val isSyncingHealthConnect = MutableStateFlow(false)
     private val healthConnectStatusMessage = MutableStateFlow<String?>(null)
+    private val healthRecoverySummary = MutableStateFlow<HealthRecoverySummary?>(null)
     private val snackbarMessage = MutableStateFlow<String?>(null)
     private val activeWorkout = MutableStateFlow<ActiveWorkoutState?>(null)
     private val selectedAiProvider = MutableStateFlow(geminiApiKeyStore.getSelectedProvider())
@@ -193,16 +198,33 @@ class CoachViewModel(
         val isCloudSyncing: Boolean,
         val isHealthSyncing: Boolean,
         val healthStatusMessage: String?,
-        val lastHealthAutoSyncMillis: Long?
+        val lastHealthAutoSyncMillis: Long?,
+        val healthWriteBackEnabled: Boolean,
+        val recoverySummary: HealthRecoverySummary?
     )
+
+    private val healthExtrasFlow = combine(
+        localRepository.healthConnectWriteBackEnabledFlow,
+        healthRecoverySummary
+    ) { writeBackEnabled, recovery ->
+        writeBackEnabled to recovery
+    }
 
     private val syncFlagsFlow = combine(
         isSyncingCloud,
         isSyncingHealthConnect,
         healthConnectStatusMessage,
-        localRepository.lastHealthSyncMillisFlow
-    ) { cloudSyncing, hcSyncing, hcMessage, lastHcSyncMillis ->
-        SyncUiFlags(cloudSyncing, hcSyncing, hcMessage, lastHcSyncMillis)
+        localRepository.lastHealthSyncMillisFlow,
+        healthExtrasFlow
+    ) { cloudSyncing, hcSyncing, hcMessage, lastHcSyncMillis, (writeBackEnabled, recovery) ->
+        SyncUiFlags(
+            isCloudSyncing = cloudSyncing,
+            isHealthSyncing = hcSyncing,
+            healthStatusMessage = hcMessage,
+            lastHealthAutoSyncMillis = lastHcSyncMillis,
+            healthWriteBackEnabled = writeBackEnabled,
+            recoverySummary = recovery
+        )
     }
 
     private data class ProfileAndFeedback(
@@ -296,14 +318,23 @@ class CoachViewModel(
             localUnifiedPlan
         }
 
-        val localRec = CoachingEngine.generateDailyRecommendation(sessions, status, nowMillis)
+        val localRec = CoachingEngine.generateDailyRecommendation(
+            sessions = sessions,
+            todayStatus = status,
+            nowMillis = nowMillis,
+            athleteProfile = profileFeedback.athleteProfile
+        )
 
         CoachUiState(
             greetingPeriod = DateTimeHelper.getGreetingPeriod(nowMillis),
             todayStatus = status,
             allSessions = sessions,
             recentSessions = sessions.take(5),
-            weeklyRhythm = CoachingEngine.computeWeeklyRhythm(sessions, nowMillis),
+            weeklyRhythm = CoachingEngine.computeWeeklyRhythm(
+                sessions = sessions,
+                nowMillis = nowMillis,
+                athleteProfile = profileFeedback.athleteProfile
+            ),
             recommendation = localRec,
             dailyCoachPlan = effectiveUnifiedPlan,
             athleteProfile = profileFeedback.athleteProfile,
@@ -318,6 +349,8 @@ class CoachViewModel(
             isSyncingHealthConnect = syncFlags.isHealthSyncing,
             healthConnectStatusMessage = syncFlags.healthStatusMessage,
             lastHealthAutoSyncMillis = syncFlags.lastHealthAutoSyncMillis,
+            healthConnectWriteBackEnabled = syncFlags.healthWriteBackEnabled,
+            healthRecoverySummary = syncFlags.recoverySummary,
             snackbarMessage = message,
             activeWorkout = liveWorkout,
             aiProvider = aiSnapshot.provider,
@@ -346,6 +379,18 @@ class CoachViewModel(
             observeCloudThemePreference()
         }
         hydrateCachedPlanAndObserveAutoFetch()
+        refreshHealthRecoverySummary()
+    }
+
+    private fun refreshHealthRecoverySummary() {
+        viewModelScope.launch {
+            if (healthConnectManager.checkAvailability() == HealthConnectAvailability.AVAILABLE) {
+                val summary = healthConnectManager.readRecoverySummary()
+                if (summary.hasAnyMetric) {
+                    healthRecoverySummary.value = summary
+                }
+            }
+        }
     }
 
     private fun hydrateCachedPlanAndObserveAutoFetch() {
@@ -566,6 +611,7 @@ class CoachViewModel(
             } else {
                 localRepository.addSession(session)
             }
+            maybeWriteBackSessionToHealthConnect(session)
 
             invalidateDailyPlanCache()
             snackbarMessage.value = when (rating) {
@@ -705,7 +751,8 @@ class CoachViewModel(
                     athleteProfile = athleteProfile,
                     recentEvaluations = recentEvaluations,
                     groqModel = groqModel,
-                    onGroqModelAutoUpdated = { updated -> handleAutoUpdatedGroqModel(updated) }
+                    onGroqModelAutoUpdated = { updated -> handleAutoUpdatedGroqModel(updated) },
+                    recoverySummary = healthRecoverySummary.value
                 )
             ) {
                 is UnifiedDailyPlanResult.Success -> {
@@ -754,7 +801,8 @@ class CoachViewModel(
                     groqModel = activeGroqModel,
                     onGroqModelAutoUpdated = { updated -> handleAutoUpdatedGroqModel(updated) },
                     athleteProfile = state.athleteProfile,
-                    recentEvaluations = state.recentEvaluations
+                    recentEvaluations = state.recentEvaluations,
+                    recoverySummary = healthRecoverySummary.value
                 )
             ) {
                 is WeeklyReviewResult.Success -> {
@@ -947,7 +995,50 @@ class CoachViewModel(
             } else if (backgroundGranted) {
                 snackbarMessage.value = "Sinkronisasi latar belakang Health Connect (tiap 6 jam) aktif!"
             }
+            refreshHealthRecoverySummary()
         }
+    }
+
+    fun setHealthConnectWriteBackEnabled(
+        enabled: Boolean,
+        onPermissionNeeded: (Set<String>) -> Unit
+    ) {
+        viewModelScope.launch {
+            if (!enabled) {
+                localRepository.setHealthConnectWriteBackEnabled(false)
+                snackbarMessage.value = "Simpan otomatis ke Health Connect dimatikan."
+                return@launch
+            }
+            if (healthConnectManager.checkAvailability() != HealthConnectAvailability.AVAILABLE) {
+                snackbarMessage.value = "Health Connect tidak tersedia di perangkat ini."
+                return@launch
+            }
+            if (healthConnectManager.hasWriteExercisePermission()) {
+                localRepository.setHealthConnectWriteBackEnabled(true)
+                snackbarMessage.value = "Simpan otomatis sesi selesai ke Health Connect aktif!"
+            } else {
+                onPermissionNeeded(setOf(healthConnectManager.writeExercisePermission))
+            }
+        }
+    }
+
+    fun onHealthConnectWritePermissionResult(grantedPermissions: Set<String>) {
+        viewModelScope.launch {
+            val granted = healthConnectManager.writeExercisePermission in grantedPermissions ||
+                healthConnectManager.hasWriteExercisePermission()
+            localRepository.setHealthConnectWriteBackEnabled(granted)
+            snackbarMessage.value = if (granted) {
+                "Simpan otomatis sesi selesai ke Health Connect aktif!"
+            } else {
+                "Izin tulis olahraga Health Connect tidak diberikan."
+            }
+        }
+    }
+
+    private suspend fun maybeWriteBackSessionToHealthConnect(session: WorkoutSession) {
+        val enabled = localRepository.healthConnectWriteBackEnabledFlow.first()
+        if (!enabled) return
+        healthConnectManager.writeExerciseSession(session)
     }
 
     private suspend fun offerOptionalHealthPermissionsOnceSafely(
@@ -984,6 +1075,7 @@ class CoachViewModel(
             )
             syncResult.fold(
                 onSuccess = { outcome ->
+                    refreshHealthRecoverySummary()
                     val syncedSessions = outcome.sessions
                     val localNewCount = localRepository.upsertSyncedSessions(syncedSessions)
                     localRepository.updateHealthSyncMetadata(
@@ -1080,6 +1172,7 @@ class CoachViewModel(
             if (repo != null && !uid.isNullOrBlank()) {
                 repo.createWorkoutSession(uid, session).fold(
                     onSuccess = {
+                        maybeWriteBackSessionToHealthConnect(session)
                         snackbarMessage.value = if (isIdeal) {
                             "Mantap! Sesi ${option.sportType.displayName} tersimpan ke cloud!"
                         } else {
@@ -1092,6 +1185,7 @@ class CoachViewModel(
                 )
             } else {
                 localRepository.addSession(session)
+                maybeWriteBackSessionToHealthConnect(session)
                 snackbarMessage.value = if (isIdeal) {
                     "Mantap! Sesi ${option.sportType.displayName} tersimpan!"
                 } else {
@@ -1209,6 +1303,7 @@ class CoachViewModel(
             if (repo != null && !uid.isNullOrBlank()) {
                 repo.createWorkoutSession(uid, session).fold(
                     onSuccess = {
+                        maybeWriteBackSessionToHealthConnect(session)
                         snackbarMessage.value = when (current.isFromIdealSuggestion) {
                             true -> "Mantap! Sesi ${current.sportType.displayName} ($safeDuration mnt) tercatat real-time ke cloud!"
                             false -> "Keren banget! Langkah anti-mager ($safeDuration mnt) tersimpan ke cloud!"
@@ -1221,6 +1316,7 @@ class CoachViewModel(
                 )
             } else {
                 localRepository.addSession(session)
+                maybeWriteBackSessionToHealthConnect(session)
                 snackbarMessage.value = when (current.isFromIdealSuggestion) {
                     true -> "Mantap! Sesi ${current.sportType.displayName} ($safeDuration mnt) tercatat real-time!"
                     false -> "Keren banget! Langkah anti-mager ($safeDuration mnt) tersimpan!"
@@ -1263,6 +1359,7 @@ class CoachViewModel(
             if (repo != null && !uid.isNullOrBlank()) {
                 repo.createWorkoutSession(uid, session).fold(
                     onSuccess = {
+                        maybeWriteBackSessionToHealthConnect(session)
                         snackbarMessage.value =
                             "Sesi ${sportType.displayName} (${session.durationMin} menit) tersimpan di cloud!"
                     },
@@ -1272,6 +1369,7 @@ class CoachViewModel(
                 )
             } else {
                 localRepository.addSession(session)
+                maybeWriteBackSessionToHealthConnect(session)
                 snackbarMessage.value =
                     "Sesi ${sportType.displayName} (${session.durationMin} menit) berhasil disimpan!"
             }
@@ -1422,18 +1520,53 @@ class CoachViewModel(
     }
 
     /**
-     * Menimpa data lama dengan isi [snapshot] backup yang sudah divalidasi, memulihkan
-     * profil atlet, evaluasi RPE, dan preferensi (tema, pengingat harian, pilihan penyedia AI
-     * tanpa menyentuh API Key), lalu menyegarkan UI.
+     * Memulihkan isi [snapshot] backup yang sudah divalidasi dengan mode [BackupImportMode]:
+     * - [BackupImportMode.MERGE]: menggabungkan sesi & evaluasi baru tanpa menghapus data saat ini.
+     * - [BackupImportMode.REPLACE]: menimpa riwayat latihan, evaluasi, profil atlet, dan preferensi.
+     * Tidak pernah menyentuh API Key AI yang tersimpan di perangkat.
      */
     fun restoreFromBackup(
         snapshot: AppBackupSnapshot,
+        mode: BackupImportMode = BackupImportMode.MERGE,
         onComplete: (Boolean, String) -> Unit
     ) {
         viewModelScope.launch {
             try {
                 val repo = firebaseRepository
                 val uid = currentUserId
+
+                if (mode == BackupImportMode.MERGE) {
+                    val addedSessionsCount = if (repo != null && !uid.isNullOrBlank()) {
+                        val upsertResult = repo.upsertSyncedSessions(
+                            userId = uid,
+                            incomingSessions = snapshot.workoutSessions,
+                            existingSessions = uiState.value.allSessions
+                        )
+                        if (upsertResult.isFailure) {
+                            val msg = upsertResult.exceptionOrNull()?.localizedMessage
+                                ?: "Gagal menggabungkan data backup ke cloud."
+                            snackbarMessage.value = msg
+                            onComplete(false, msg)
+                            return@launch
+                        }
+                        upsertResult.getOrDefault(0)
+                    } else {
+                        localRepository.mergeImportedSessions(snapshot.workoutSessions)
+                    }
+
+                    val addedEvalsCount = localRepository.mergeEvaluations(snapshot.workoutEvaluations)
+                    invalidateDailyPlanCache()
+                    val evalSuffix = if (addedEvalsCount > 0) " & $addedEvalsCount evaluasi baru" else ""
+                    val msg = if (addedSessionsCount > 0 || addedEvalsCount > 0) {
+                        "Backup digabungkan: +$addedSessionsCount sesi latihan$evalSuffix ditambahkan!"
+                    } else {
+                        "Semua sesi di backup sudah ada di perangkat (tidak ada duplikat ditambahkan)."
+                    }
+                    snackbarMessage.value = msg
+                    onComplete(true, msg)
+                    return@launch
+                }
+
                 if (repo != null && !uid.isNullOrBlank()) {
                     val clearResult = repo.clearAllWorkoutSessions(uid)
                     if (clearResult.isFailure) {

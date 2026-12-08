@@ -24,6 +24,11 @@ import java.time.LocalDate
 import java.time.format.DateTimeFormatter
 import java.util.UUID
 
+enum class BackupImportMode {
+    MERGE,
+    REPLACE
+}
+
 data class BackupPreferences(
     val themeMode: AppThemeMode = AppThemeMode.WARM_CREAM,
     val reminderSettings: ReminderSettings = ReminderSettings(),
@@ -124,6 +129,56 @@ object AppBackupCodec {
             workoutEvaluations = sortedEvals,
             hasPreferencesSection = true
         )
+    }
+
+    /**
+     * Menggabungkan sesi latihan dari backup ke daftar lokal yang sudah ada tanpa duplikat
+     * berdasarkan `id` maupun `externalId`. Mengembalikan pasangan `(daftarGabungan, jumlahDitambahkan)`.
+     */
+    fun mergeSessions(
+        existing: List<WorkoutSession>,
+        incoming: List<WorkoutSession>
+    ): Pair<List<WorkoutSession>, Int> {
+        val existingIds = existing.map { it.id }.toMutableSet()
+        val existingExternalIds = existing
+            .mapNotNull { it.externalId?.trim()?.takeIf { ext -> ext.isNotEmpty() } }
+            .toMutableSet()
+        val merged = existing.toMutableList()
+        var addedCount = 0
+
+        for (candidate in incoming) {
+            val extId = candidate.externalId?.trim()?.takeIf { it.isNotEmpty() }
+            val isDuplicate = candidate.id in existingIds ||
+                (extId != null && extId in existingExternalIds)
+            if (!isDuplicate) {
+                merged.add(candidate)
+                existingIds.add(candidate.id)
+                if (extId != null) existingExternalIds.add(extId)
+                addedCount++
+            }
+        }
+
+        val sorted = merged.sortedByDescending {
+            DateTimeHelper.parseIsoToMillis(it.startedAtIso) ?: 0L
+        }
+        return sorted to addedCount
+    }
+
+    /**
+     * Menggabungkan log evaluasi RPE dari backup ke daftar lokal tanpa menimpa evaluasi yang sudah ada.
+     */
+    fun mergeEvaluations(
+        existing: List<WorkoutEvaluation>,
+        incoming: List<WorkoutEvaluation>
+    ): List<WorkoutEvaluation> {
+        val seenIds = existing.map { it.id }.toMutableSet()
+        val merged = existing.toMutableList()
+        for (eval in incoming) {
+            if (seenIds.add(eval.id)) {
+                merged.add(eval)
+            }
+        }
+        return merged.sortedByDescending { it.evaluatedAtMillis }
     }
 
     fun encodeToJson(snapshot: AppBackupSnapshot): String {

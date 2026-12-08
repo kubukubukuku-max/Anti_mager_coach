@@ -4,6 +4,7 @@ import com.example.domain.CoachHistoryAggregator
 import com.example.domain.CoachingEngine
 import com.example.domain.DailyPlanEnforcer
 import com.example.domain.DateTimeHelper
+import com.example.health.HealthRecoverySummary
 import com.example.model.AthleteProfile
 import com.example.model.DailyRecommendation
 import com.example.model.DumbbellItem
@@ -235,7 +236,8 @@ object GeminiCoachService {
         sessions: List<WorkoutSession>,
         athleteProfile: AthleteProfile = AthleteProfile(),
         recentEvaluations: List<WorkoutEvaluation> = emptyList(),
-        nowMillis: Long = System.currentTimeMillis()
+        nowMillis: Long = System.currentTimeMillis(),
+        recoverySummary: HealthRecoverySummary? = null
     ): UnifiedDailyPlanResult = withContext(Dispatchers.IO) {
         val cleanKey = apiKey.trim()
         if (cleanKey.isEmpty()) {
@@ -250,7 +252,8 @@ object GeminiCoachService {
                 sessions = sessions,
                 athleteProfile = athleteProfile,
                 recentEvaluations = recentEvaluations,
-                nowMillis = nowMillis
+                nowMillis = nowMillis,
+                recoverySummary = recoverySummary
             )
         }
 
@@ -262,7 +265,8 @@ object GeminiCoachService {
                     sessions = sessions,
                     athleteProfile = athleteProfile,
                     recentEvaluations = recentEvaluations,
-                    nowMillis = nowMillis
+                    nowMillis = nowMillis,
+                    recoverySummary = recoverySummary
                 )
             )
         }
@@ -301,7 +305,8 @@ object GeminiCoachService {
         sessions: List<WorkoutSession>,
         nowMillis: Long = System.currentTimeMillis(),
         athleteProfile: AthleteProfile = AthleteProfile(),
-        recentEvaluations: List<WorkoutEvaluation> = emptyList()
+        recentEvaluations: List<WorkoutEvaluation> = emptyList(),
+        recoverySummary: HealthRecoverySummary? = null
     ): WeeklyReviewResult = withContext(Dispatchers.IO) {
         val cleanKey = apiKey.trim()
         if (cleanKey.isEmpty()) {
@@ -316,7 +321,8 @@ object GeminiCoachService {
                 sessions = sessions,
                 nowMillis = nowMillis,
                 athleteProfile = athleteProfile,
-                recentEvaluations = recentEvaluations
+                recentEvaluations = recentEvaluations,
+                recoverySummary = recoverySummary
             )
         }
 
@@ -328,7 +334,8 @@ object GeminiCoachService {
                     sessions = sessions,
                     nowMillis = nowMillis,
                     athleteProfile = athleteProfile,
-                    recentEvaluations = recentEvaluations
+                    recentEvaluations = recentEvaluations,
+                    recoverySummary = recoverySummary
                 )
             )
         }

@@ -1,5 +1,6 @@
 package com.example.domain
 
+import com.example.health.HealthRecoverySummary
 import com.example.model.SportType
 import com.example.model.WorkoutSession
 import java.util.Calendar
@@ -187,15 +188,22 @@ object CoachHistoryAggregator {
      */
     fun buildPromptContext(
         sessions: List<WorkoutSession>,
-        nowMillis: Long = System.currentTimeMillis()
+        nowMillis: Long = System.currentTimeMillis(),
+        recoverySummary: HealthRecoverySummary? = null
     ): String {
         val profile = aggregate(sessions, nowMillis)
+        val recoveryBlock = buildRecoverySection(recoverySummary)
         if (profile.totalSessions == 0) {
-            return """
-                === PROFIL RIWAYAT OLAHRAGA SEPANJANG MASA ===
-                - Status: Pengguna baru, belum ada sesi olahraga tercatat di database lokal maupun Health Connect.
-                - Arah Coaching: Sambut dengan hangat, bantu mulai perlahan tanpa tekanan, dan bangun kebiasaan awal yang menyenangkan.
-            """.trimIndent()
+            return buildString {
+                appendLine("=== PROFIL RIWAYAT OLAHRAGA SEPANJANG MASA ===")
+                appendLine("- Status: Pengguna baru, belum ada sesi olahraga tercatat di database lokal maupun Health Connect.")
+                append("- Arah Coaching: Sambut dengan hangat, bantu mulai perlahan tanpa tekanan, dan bangun kebiasaan awal yang menyenangkan.")
+                if (recoveryBlock.isNotEmpty()) {
+                    appendLine()
+                    appendLine()
+                    append(recoveryBlock)
+                }
+            }
         }
 
         val sb = StringBuilder()
@@ -297,7 +305,31 @@ object CoachHistoryAggregator {
             sb.appendLine()
         }
 
+        if (recoveryBlock.isNotEmpty()) {
+            sb.appendLine()
+            sb.append(recoveryBlock)
+        }
+
         return sb.toString().trimEnd()
+    }
+
+    private fun buildRecoverySection(recoverySummary: HealthRecoverySummary?): String {
+        if (recoverySummary == null || !recoverySummary.hasAnyMetric) return ""
+        return buildString {
+            appendLine("=== DATA PEMULIHAN & AKTIVITAS HARIAN (HEALTH CONNECT) ===")
+            recoverySummary.todaySteps?.let { steps ->
+                appendLine("- Langkah hari ini: $steps langkah")
+            }
+            recoverySummary.avgStepsLast7Days?.let { avg ->
+                appendLine("- Rata-rata langkah 7 hari terakhir: $avg langkah/hari")
+            }
+            recoverySummary.lastNightSleepMinutes?.let { mins ->
+                val hours = mins / 60
+                val rem = mins % 60
+                val sleepText = if (hours > 0) "${hours} jam ${rem} menit" else "$mins menit"
+                appendLine("- Durasi tidur terakhir: $sleepText ($mins menit)")
+            }
+        }.trimEnd()
     }
 
     internal fun formatDurationMinutesAndHours(totalMinutes: Int): String {

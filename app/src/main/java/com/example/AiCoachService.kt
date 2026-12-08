@@ -4,6 +4,7 @@ import com.example.domain.CoachHistoryAggregator
 import com.example.domain.CoachingEngine
 import com.example.domain.DailyPlanEnforcer
 import com.example.domain.DateTimeHelper
+import com.example.health.HealthRecoverySummary
 import com.example.model.AthleteProfile
 import com.example.model.DailyCoachPlan
 import com.example.model.DailyRecommendation
@@ -409,7 +410,8 @@ object AiCoachService {
         recentEvaluations: List<WorkoutEvaluation> = emptyList(),
         nowMillis: Long = System.currentTimeMillis(),
         groqModel: String = GROQ_MODEL_NAME,
-        onGroqModelAutoUpdated: (String) -> Unit = {}
+        onGroqModelAutoUpdated: (String) -> Unit = {},
+        recoverySummary: HealthRecoverySummary? = null
     ): UnifiedDailyPlanResult {
         val cleanKey = apiKey.trim()
         val effectiveProvider = resolveEffectiveProvider(provider, cleanKey)
@@ -425,7 +427,8 @@ object AiCoachService {
                 sessions = sessions,
                 athleteProfile = athleteProfile,
                 recentEvaluations = recentEvaluations,
-                nowMillis = nowMillis
+                nowMillis = nowMillis,
+                recoverySummary = recoverySummary
             )
             AiProvider.GROQ -> generateGroqUnifiedDailyPlan(
                 apiKey = cleanKey,
@@ -434,7 +437,8 @@ object AiCoachService {
                 recentEvaluations = recentEvaluations,
                 nowMillis = nowMillis,
                 groqModel = groqModel,
-                onGroqModelAutoUpdated = onGroqModelAutoUpdated
+                onGroqModelAutoUpdated = onGroqModelAutoUpdated,
+                recoverySummary = recoverySummary
             )
         }
     }
@@ -447,7 +451,8 @@ object AiCoachService {
         groqModel: String = GROQ_MODEL_NAME,
         onGroqModelAutoUpdated: (String) -> Unit = {},
         athleteProfile: AthleteProfile = AthleteProfile(),
-        recentEvaluations: List<WorkoutEvaluation> = emptyList()
+        recentEvaluations: List<WorkoutEvaluation> = emptyList(),
+        recoverySummary: HealthRecoverySummary? = null
     ): WeeklyReviewResult {
         val cleanKey = apiKey.trim()
         val effectiveProvider = resolveEffectiveProvider(provider, cleanKey)
@@ -463,7 +468,8 @@ object AiCoachService {
                 sessions = sessions,
                 nowMillis = nowMillis,
                 athleteProfile = athleteProfile,
-                recentEvaluations = recentEvaluations
+                recentEvaluations = recentEvaluations,
+                recoverySummary = recoverySummary
             )
             AiProvider.GROQ -> generateGroqWeeklyReview(
                 apiKey = cleanKey,
@@ -472,7 +478,8 @@ object AiCoachService {
                 groqModel = groqModel,
                 onGroqModelAutoUpdated = onGroqModelAutoUpdated,
                 athleteProfile = athleteProfile,
-                recentEvaluations = recentEvaluations
+                recentEvaluations = recentEvaluations,
+                recoverySummary = recoverySummary
             )
         }
     }
@@ -541,11 +548,13 @@ object AiCoachService {
         sessions: List<WorkoutSession>,
         athleteProfile: AthleteProfile = AthleteProfile(),
         recentEvaluations: List<WorkoutEvaluation> = emptyList(),
-        nowMillis: Long = System.currentTimeMillis()
+        nowMillis: Long = System.currentTimeMillis(),
+        recoverySummary: HealthRecoverySummary? = null
     ): String {
         val fullHistoryContext = CoachHistoryAggregator.buildPromptContext(
             sessions = sessions,
-            nowMillis = nowMillis
+            nowMillis = nowMillis,
+            recoverySummary = recoverySummary
         )
         val todayLocalDate = DateTimeHelper.toLocalDate(nowMillis)
         val todayFullIndo = DateTimeHelper.formatIndonesianFullDate(todayLocalDate)
@@ -628,11 +637,13 @@ object AiCoachService {
         sessions: List<WorkoutSession>,
         nowMillis: Long = System.currentTimeMillis(),
         athleteProfile: AthleteProfile = AthleteProfile(),
-        recentEvaluations: List<WorkoutEvaluation> = emptyList()
+        recentEvaluations: List<WorkoutEvaluation> = emptyList(),
+        recoverySummary: HealthRecoverySummary? = null
     ): String {
         val fullHistoryContext = CoachHistoryAggregator.buildPromptContext(
             sessions = sessions,
-            nowMillis = nowMillis
+            nowMillis = nowMillis,
+            recoverySummary = recoverySummary
         )
         val rhythm = CoachingEngine.computeWeeklyRhythm(sessions, nowMillis)
         val todayLocalDate = DateTimeHelper.toLocalDate(nowMillis)
@@ -885,14 +896,16 @@ object AiCoachService {
         recentEvaluations: List<WorkoutEvaluation>,
         nowMillis: Long,
         groqModel: String,
-        onGroqModelAutoUpdated: (String) -> Unit
+        onGroqModelAutoUpdated: (String) -> Unit,
+        recoverySummary: HealthRecoverySummary? = null
     ): UnifiedDailyPlanResult = withContext(Dispatchers.IO) {
         val systemPrompt = buildUnifiedDailySystemPrompt()
         val userPrompt = buildUnifiedDailyUserPrompt(
             sessions = sessions,
             athleteProfile = athleteProfile,
             recentEvaluations = recentEvaluations,
-            nowMillis = nowMillis
+            nowMillis = nowMillis,
+            recoverySummary = recoverySummary
         )
         val dateKey = DateTimeHelper.toLocalDateKey(nowMillis)
 
@@ -940,7 +953,8 @@ object AiCoachService {
         groqModel: String,
         onGroqModelAutoUpdated: (String) -> Unit,
         athleteProfile: AthleteProfile = AthleteProfile(),
-        recentEvaluations: List<WorkoutEvaluation> = emptyList()
+        recentEvaluations: List<WorkoutEvaluation> = emptyList(),
+        recoverySummary: HealthRecoverySummary? = null
     ): WeeklyReviewResult = withContext(Dispatchers.IO) {
         val systemPrompt =
             "Kamu adalah \"Anti-Mager Coach\", Personal Fitness Coach pribadi yang mengenal perjalanan latihan pengguna sejak awal hingga hari ini. Gaya bicaramu hangat, suportif, santai, anti-stres, berbahasa Indonesia natural. Selalu apresiasi progres jangka panjang & rekor, soroti tren bulanan serta pola hari rawan mager, perhatikan Profil Atlet dan 5 evaluasi RPE terakhir, dan beri arahan beban bertahap (progressive overload atau active recovery). Balas rapi maksimal 3 poin pendek dengan emoji."
@@ -948,7 +962,8 @@ object AiCoachService {
             sessions = sessions,
             nowMillis = nowMillis,
             athleteProfile = athleteProfile,
-            recentEvaluations = recentEvaluations
+            recentEvaluations = recentEvaluations,
+            recoverySummary = recoverySummary
         )
 
         when (
@@ -1055,7 +1070,8 @@ object AiCoachService {
             val requestBody = buildGroqRequestJson(
                 model = safeModel,
                 systemPrompt = systemPrompt,
-                userPrompt = userPrompt
+                userPrompt = userPrompt,
+                expectJson = expectJson
             )
             OutputStreamWriter(connection.outputStream, Charsets.UTF_8).use { writer ->
                 writer.write(requestBody)
@@ -1133,11 +1149,14 @@ object AiCoachService {
     /**
      * Membangun payload JSON untuk endpoint OpenAI-compatible Groq dengan `max_tokens = 4096`
      * dan TANPA `response_format` agar kompatibel penuh dengan model reasoning (`openai/gpt-oss-*`).
+     * Untuk request JSON terstruktur (`expectJson = true`), `temperature` diturunkan ke `0.4`
+     * dan `reasoning_effort = "low"` ditambahkan khusus model `gpt-oss` agar tidak boros token.
      */
     internal fun buildGroqRequestJson(
         model: String = GROQ_MODEL_NAME,
         systemPrompt: String,
-        userPrompt: String
+        userPrompt: String,
+        expectJson: Boolean = false
     ): String {
         val safeModel = sanitizeGroqModel(model, migrateLegacyLlama = false)
         val payload = linkedMapOf<String, Any?>(
@@ -1146,9 +1165,12 @@ object AiCoachService {
                 mapOf("role" to "system", "content" to systemPrompt),
                 mapOf("role" to "user", "content" to userPrompt)
             ),
-            "temperature" to 0.7,
+            "temperature" to if (expectJson) 0.4 else 0.7,
             "max_tokens" to GROQ_MAX_TOKENS
         )
+        if (safeModel.contains("gpt-oss", ignoreCase = true)) {
+            payload["reasoning_effort"] = "low"
+        }
         return moshiMapAdapter.toJson(payload)
     }
 

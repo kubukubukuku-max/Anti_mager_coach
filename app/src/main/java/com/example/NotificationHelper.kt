@@ -13,6 +13,14 @@ import android.os.Build
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
+import com.example.model.AthleteProfile
+import com.example.model.RoutineOffDayTreatment
+import java.time.LocalDate
+
+data class ReminderNotificationCopy(
+    val title: String,
+    val body: String
+)
 
 object NotificationHelper {
 
@@ -26,6 +34,36 @@ object NotificationHelper {
     const val NOTIFICATION_TITLE = "Waktunya Cek Energi ✨"
     const val NOTIFICATION_BODY =
         "Mau gerak santai 15 menit, latihan dumbbell, atau istirahat hari ini? Cek saranmu yuk."
+
+    const val OFF_DAY_REST_TITLE = "Hari Istirahat & Pemulihan 🌿"
+    const val OFF_DAY_REST_BODY =
+        "Hari ini jadwal libur/puasa (Istirahat Total). Fokus tidur cukup, hidrasi, dan pemulihan tubuh ya."
+
+    const val OFF_DAY_MOBILITY_TITLE = "Hari Mobilitas Ringan ✨"
+    const val OFF_DAY_MOBILITY_BODY =
+        "Hari ini jadwal libur/puasa. Yuk lakukan peregangan lembut atau jalan santai 5-15 menit tanpa beban berat."
+
+    fun resolveDailyReminderCopy(
+        athleteProfile: AthleteProfile,
+        today: LocalDate = LocalDate.now()
+    ): ReminderNotificationCopy {
+        if (!athleteProfile.isRoutineOffDay(today)) {
+            return ReminderNotificationCopy(
+                title = NOTIFICATION_TITLE,
+                body = NOTIFICATION_BODY
+            )
+        }
+        return when (athleteProfile.routineOffDayTreatment) {
+            RoutineOffDayTreatment.TOTAL_REST -> ReminderNotificationCopy(
+                title = OFF_DAY_REST_TITLE,
+                body = OFF_DAY_REST_BODY
+            )
+            RoutineOffDayTreatment.LIGHT_MOBILITY -> ReminderNotificationCopy(
+                title = OFF_DAY_MOBILITY_TITLE,
+                body = OFF_DAY_MOBILITY_BODY
+            )
+        }
+    }
 
     fun hasNotificationPermission(context: Context): Boolean {
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -77,7 +115,11 @@ object NotificationHelper {
     /**
      * Displays a high-priority heads-up workout reminder notification that opens [MainActivity].
      */
-    fun showWorkoutNotification(context: Context) {
+    fun showWorkoutNotification(
+        context: Context,
+        title: String = NOTIFICATION_TITLE,
+        body: String = NOTIFICATION_BODY
+    ) {
         val appContext = context.applicationContext
         createNotificationChannel(appContext)
 
@@ -100,9 +142,9 @@ object NotificationHelper {
 
         val notification = NotificationCompat.Builder(appContext, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.ic_popup_reminder)
-            .setContentTitle(NOTIFICATION_TITLE)
-            .setContentText(NOTIFICATION_BODY)
-            .setStyle(NotificationCompat.BigTextStyle().bigText(NOTIFICATION_BODY))
+            .setContentTitle(title)
+            .setContentText(body)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(body))
             .setPriority(NotificationCompat.PRIORITY_HIGH)
             .setCategory(NotificationCompat.CATEGORY_REMINDER)
             .setSound(defaultSoundUri)

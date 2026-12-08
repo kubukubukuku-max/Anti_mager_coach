@@ -15,18 +15,21 @@ import org.json.JSONObject
 import java.io.BufferedInputStream
 import java.io.BufferedReader
 import java.io.File
+import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.InputStreamReader
 import java.net.HttpURLConnection
 import java.net.URI
 import java.net.URL
+import java.security.MessageDigest
 import kotlin.coroutines.coroutineContext
 
 sealed class UpdateCheckResult {
     data class UpdateAvailable(
         val latestVersion: String,
         val notes: String,
-        val apkUrl: String
+        val apkUrl: String,
+        val checksumUrl: String? = null
     ) : UpdateCheckResult()
 
     data class UpToDate(
@@ -139,6 +142,8 @@ object UpdateChecker {
     suspend fun downloadApkToCache(
         context: Context,
         apkUrl: String,
+        expectedChecksumUrl: String? = null,
+        expectedApkFileName: String? = null,
         onProgress: (percent: Int?, downloadedBytes: Long, totalBytes: Long) -> Unit
     ): Result<File> = withContext(Dispatchers.IO) {
         val cleanUrl = apkUrl.trim()
@@ -211,6 +216,19 @@ object UpdateChecker {
             if (!partFile.renameTo(targetFile)) {
                 partFile.copyTo(targetFile, overwrite = true)
                 partFile.delete()
+            }
+
+            if (!expectedChecksumUrl.isNullOrBlank()) {
+                val checksumText = fetchChecksumText(expectedChecksumUrl.trim(), userAgent)
+                val verification = verifyDownloadedApkChecksum(
+                    apkFile = targetFile,
+                    checksumText = checksumText,
+                    expectedFileName = expectedApkFileName
+                )
+                if (verification.isFailure) {
+                    runCatching { targetFile.delete() }
+                    return@withContext verification
+                }
             }
 
             onProgress(100, downloadedBytes, if (totalBytes > 0L) totalBytes else downloadedBytes)
@@ -333,20 +351,30 @@ object UpdateChecker {
             .trim()
             .ifEmpty { "Peningkatan stabilitas, performa, dan perbaikan ringan pada Anti-Mager Coach." }
 
-        val apkDownloadUrl = assets.firstOrNull { asset ->
+        val apkAsset = assets.firstOrNull { asset ->
             val url = asset.downloadUrl.trim()
             val isApk = asset.name.endsWith(".apk", ignoreCase = true) ||
                 url.endsWith(".apk", ignoreCase = true)
             isApk && isTrustedGitHubUrl(url)
+        } ?: return UpdateCheckResult.Error(
+            "Versi $latestVersion tersedia, tetapi file APK (.apk) belum dilampirkan di rilis GitHub."
+        )
+        val apkDownloadUrl = apkAsset.downloadUrl.trim()
+
+        val checksumDownloadUrl = assets.firstOrNull { asset ->
+            val url = asset.downloadUrl.trim()
+            val lowerName = asset.name.trim().lowercase()
+            val isChecksum = lowerName == "checksums.txt" ||
+                lowerName.endsWith(".sha256") ||
+                lowerName.endsWith("checksums.txt")
+            isChecksum && isTrustedGitHubUrl(url)
         }?.downloadUrl?.trim()
-            ?: return UpdateCheckResult.Error(
-                "Versi $latestVersion tersedia, tetapi file APK (.apk) belum dilampirkan di rilis GitHub."
-            )
 
         return UpdateCheckResult.UpdateAvailable(
             latestVersion = latestVersion,
             notes = notes,
-            apkUrl = apkDownloadUrl
+            apkUrl = apkDownloadUrl,
+            checksumUrl = checksumDownloadUrl
         )
     }
 
@@ -406,6 +434,88 @@ object UpdateChecker {
                 )
         } catch (_: Exception) {
             false
+        }
+    }
+
+    internal fun parseSha256FromChecksumText(
+        text: String,
+        expectedFileName: String? = null
+    ): String? {
+        val hexRegex = Regex("^([a-fA-F0-9]{64})(?:\\s+\\*?(.+))?$")
+        val entries = text.lineSequence()
+            .map { it.trim() }
+            .filter { it.isNotEmpty() && !it.startsWith("#") }
+            .mapNotNull { line ->
+                val match = hexRegex.matchEntire(line) ?: return@mapNotNull null
+                val hash = match.groupValues[1].lowercase()
+                val fileName = match.groupValues[2].trim().substringAfterLast('/')
+                hash to fileName
+            }
+            .toList()
+        if (entries.isEmpty()) return null
+        val cleanExpected = expectedFileName?.trim()?.substringAfterLast('/')?.takeIf { it.isNotEmpty() }
+        if (cleanExpected != null) {
+            val matched = entries.firstOrNull { (_, file) ->
+                file.equals(cleanExpected, ignoreCase = true)
+            }
+            if (matched != null) return matched.first
+        }
+        return entries.first().first
+    }
+
+    internal fun computeFileSha256(file: File): String {
+        val digest = MessageDigest.getInstance("SHA-256")
+        BufferedInputStream(FileInputStream(file), DOWNLOAD_BUFFER_SIZE).use { input ->
+            val buffer = ByteArray(DOWNLOAD_BUFFER_SIZE)
+            while (true) {
+                val read = input.read(buffer)
+                if (read == -1) break
+                digest.update(buffer, 0, read)
+            }
+        }
+        return digest.digest().joinToString("") { "%02x".format(it) }
+    }
+
+    internal fun verifyDownloadedApkChecksum(
+        apkFile: File,
+        checksumText: String?,
+        expectedFileName: String? = null
+    ): Result<File> {
+        if (checksumText.isNullOrBlank()) {
+            return Result.failure(
+                IllegalStateException("Gagal mengunduh berkas checksum SHA-256 untuk memverifikasi APK.")
+            )
+        }
+        val expectedHash = parseSha256FromChecksumText(checksumText, expectedFileName)
+            ?: return Result.failure(
+                IllegalStateException("Format checksum SHA-256 di rilis GitHub tidak valid.")
+            )
+        val actualHash = computeFileSha256(apkFile)
+        return if (actualHash.equals(expectedHash, ignoreCase = true)) {
+            Result.success(apkFile)
+        } else {
+            Result.failure(
+                IllegalStateException(
+                    "Verifikasi integritas APK gagal (SHA-256 tidak cocok). Unduhan dibatalkan demi keamanan."
+                )
+            )
+        }
+    }
+
+    private fun fetchChecksumText(checksumUrl: String, userAgent: String): String? {
+        if (!isTrustedGitHubUrl(checksumUrl)) return null
+        var conn: HttpURLConnection? = null
+        return try {
+            conn = openFollowingHttpsRedirects(checksumUrl, userAgent)
+            if (conn.responseCode in 200..299) {
+                readBoundedStream(conn)
+            } else {
+                null
+            }
+        } catch (_: Exception) {
+            null
+        } finally {
+            conn?.disconnect()
         }
     }
 

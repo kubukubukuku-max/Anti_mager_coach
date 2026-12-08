@@ -31,10 +31,12 @@ object CoachingEngine {
 
     /**
      * Analyzes workout history into structured [WorkoutInsights] before generating recommendations.
+     * Scheduled routine off-days in [athleteProfile] bridge active days without breaking the streak.
      */
     fun analyzeInsights(
         sessions: List<WorkoutSession>,
-        nowMillis: Long = System.currentTimeMillis()
+        nowMillis: Long = System.currentTimeMillis(),
+        athleteProfile: AthleteProfile = AthleteProfile()
     ): WorkoutInsights {
         if (sessions.isEmpty()) return WorkoutInsights()
 
@@ -48,27 +50,46 @@ object CoachingEngine {
 
         if (sortedActive.isEmpty()) return WorkoutInsights()
 
-        val (newestSession, newestMillis) = sortedActive.first()
+        val (_, newestMillis) = sortedActive.first()
         val daysSinceLastWorkout = DateTimeHelper.calendarDaysBetween(newestMillis, nowMillis)
             .coerceAtLeast(0)
 
-        // Consecutive active days without rest (counting backwards from today, or from yesterday if today not yet logged)
+        // Smart streak: consecutive active days bridging over scheduled routine off-days
         val activeDateKeys = sortedActive.map { DateTimeHelper.toLocalDateKey(it.second) }.toSet()
-        val todayStart = DateTimeHelper.startOfLocalDayMillis(nowMillis)
-        val todayKey = DateTimeHelper.toLocalDateKey(todayStart)
-        val yesterdayKey = DateTimeHelper.toLocalDateKey(todayStart - MILLIS_PER_DAY)
+        val todayDate = DateTimeHelper.toLocalDate(nowMillis)
+        val todayKey = todayDate.toString()
 
         var consecutiveActiveDays = 0
-        val startOffset = when {
-            activeDateKeys.contains(todayKey) -> 0
-            activeDateKeys.contains(yesterdayKey) -> 1
-            else -> -1
+        var cursor = todayDate
+        if (!activeDateKeys.contains(todayKey)) {
+            cursor = todayDate.minusDays(1)
+            var preSkip = 0
+            while (!activeDateKeys.contains(cursor.toString()) &&
+                athleteProfile.isRoutineOffDay(cursor) &&
+                preSkip < 7
+            ) {
+                cursor = cursor.minusDays(1)
+                preSkip++
+            }
         }
-        if (startOffset >= 0) {
-            var offset = startOffset
-            while (activeDateKeys.contains(DateTimeHelper.toLocalDateKey(todayStart - offset * MILLIS_PER_DAY))) {
-                consecutiveActiveDays++
-                offset++
+
+        if (activeDateKeys.contains(cursor.toString())) {
+            var bridgedOffDaysInRow = 0
+            var totalSteps = 0
+            while (totalSteps < 365) {
+                val key = cursor.toString()
+                if (activeDateKeys.contains(key)) {
+                    consecutiveActiveDays++
+                    bridgedOffDaysInRow = 0
+                    cursor = cursor.minusDays(1)
+                    totalSteps++
+                } else if (athleteProfile.isRoutineOffDay(cursor) && bridgedOffDaysInRow < 6) {
+                    bridgedOffDaysInRow++
+                    cursor = cursor.minusDays(1)
+                    totalSteps++
+                } else {
+                    break
+                }
             }
         }
 
@@ -121,9 +142,10 @@ object CoachingEngine {
     fun generateDailyRecommendation(
         sessions: List<WorkoutSession>,
         todayStatus: TodayStatus,
-        nowMillis: Long = System.currentTimeMillis()
+        nowMillis: Long = System.currentTimeMillis(),
+        athleteProfile: AthleteProfile = AthleteProfile()
     ): DailyRecommendation {
-        val insights = analyzeInsights(sessions, nowMillis)
+        val insights = analyzeInsights(sessions, nowMillis, athleteProfile)
         return when (todayStatus) {
             TodayStatus.FRESH -> buildFreshRecommendation(sessions, insights, nowMillis)
             TodayStatus.TIRED -> buildTiredRecommendation(sessions, insights, nowMillis)
@@ -143,7 +165,7 @@ object CoachingEngine {
         nowMillis: Long = System.currentTimeMillis()
     ): DailyCoachPlan {
         val profile = athleteProfile.normalized()
-        val insights = analyzeInsights(sessions, nowMillis)
+        val insights = analyzeInsights(sessions, nowMillis, profile)
         val today = DateTimeHelper.toLocalDate(nowMillis)
         val todayIndoFull = DateTimeHelper.formatIndonesianFullDate(today)
         val dateKey = DateTimeHelper.toLocalDateKey(nowMillis)
@@ -620,7 +642,8 @@ object CoachingEngine {
 
     fun computeWeeklyRhythm(
         sessions: List<WorkoutSession>,
-        nowMillis: Long = System.currentTimeMillis()
+        nowMillis: Long = System.currentTimeMillis(),
+        athleteProfile: AthleteProfile = AthleteProfile()
     ): WeeklyRhythmSummary {
         val dailyMinutesByKey = mutableMapOf<String, Int>()
         val dailyStrengthByKey = mutableMapOf<String, Int>()
@@ -677,6 +700,7 @@ object CoachingEngine {
 
         val weekIndicators = buildIndicators(DateTimeHelper.currentWeekMonToSun(nowMillis))
         val rollingIndicators = buildIndicators(DateTimeHelper.rollingLast7Days(nowMillis))
+        val smartStreak = analyzeInsights(sessions, nowMillis, athleteProfile).consecutiveActiveDays
 
         return WeeklyRhythmSummary(
             activeDaysCount = last7DayActiveDateKeys.size,
@@ -684,7 +708,8 @@ object CoachingEngine {
             strengthSessionCount = strengthCount,
             cardioSessionCount = cardioCount,
             weekDays = weekIndicators,
-            last7Days = rollingIndicators
+            last7Days = rollingIndicators,
+            smartStreakDays = smartStreak
         )
     }
 

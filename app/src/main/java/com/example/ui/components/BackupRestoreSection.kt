@@ -5,6 +5,7 @@ import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -26,6 +27,8 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.RadioButton
+import androidx.compose.material3.RadioButtonDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -37,6 +40,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
@@ -44,6 +48,7 @@ import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.data.AppBackupCodec
 import com.example.data.AppBackupSnapshot
+import com.example.data.BackupImportMode
 import com.example.ui.theme.AntiMagerTheme
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -63,7 +68,7 @@ fun BackupRestoreCard(
     currentSessionsCount: Int,
     onBuildBackupJson: () -> String,
     onParseBackupJson: (String) -> Result<AppBackupSnapshot>,
-    onConfirmRestore: (AppBackupSnapshot, (Boolean, String) -> Unit) -> Unit,
+    onConfirmRestore: (AppBackupSnapshot, BackupImportMode, (Boolean, String) -> Unit) -> Unit,
     onShowMessage: (String) -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -270,19 +275,22 @@ fun BackupRestoreCard(
         }
     }
 
-    // Confirmation Dialog before overwriting existing data
+    // Confirmation Dialog with Merge vs Replace import mode selection
     pendingRestoreSnapshot?.let { snapshot ->
+        var selectedMode by remember(snapshot) { mutableStateOf(BackupImportMode.MERGE) }
         val dateNote = snapshot.exportedAtIso.takeIf { it.length >= 10 }?.substring(0, 10)
-        val details = buildString {
+        val summaryText = buildString {
             append("File backup valid ditemukan:\n")
             append("• ${snapshot.workoutSessions.size} sesi latihan")
+            if (snapshot.workoutEvaluations.isNotEmpty()) {
+                append("\n• ${snapshot.workoutEvaluations.size} catatan evaluasi RPE")
+            }
             if (dateNote != null) {
                 append("\n• Dibuat pada: $dateNote")
             }
-            if (snapshot.hasPreferencesSection) {
-                append("\n• Preferensi tema & pengingat harian ikut dipulihkan")
+            if (snapshot.hasAthleteProfileSection) {
+                append("\n• Profil Atlet & jadwal tersimpan di backup")
             }
-            append("\n\nData saat ini ($currentSessionsCount sesi) akan ditimpa dengan isi backup. API Key AI yang tersimpan di perangkat ini tidak akan berubah.")
         }
 
         AlertDialog(
@@ -296,29 +304,72 @@ fun BackupRestoreCard(
                 )
             },
             text = {
-                Text(
-                    text = details,
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        text = summaryText,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+
+                    BackupImportModeOptionRow(
+                        title = "Gabungkan (Merge)",
+                        subtitle = "Tambahkan sesi & evaluasi baru tanpa menghapus data saat ini ($currentSessionsCount sesi).",
+                        selected = selectedMode == BackupImportMode.MERGE,
+                        accentColor = extendedColors.idealAccent,
+                        selectedBg = extendedColors.idealContainer,
+                        borderColor = extendedColors.idealBorder,
+                        defaultBorderColor = extendedColors.cardBorder,
+                        onClick = { selectedMode = BackupImportMode.MERGE },
+                        modifier = Modifier.testTag("backup_import_mode_merge")
+                    )
+
+                    BackupImportModeOptionRow(
+                        title = "Timpa Semua (Replace)",
+                        subtitle = "Ganti penuh data saat ini dengan isi backup termasuk profil & preferensi.",
+                        selected = selectedMode == BackupImportMode.REPLACE,
+                        accentColor = extendedColors.dangerTint,
+                        selectedBg = extendedColors.dangerTint.copy(alpha = 0.08f),
+                        borderColor = extendedColors.dangerTint.copy(alpha = 0.45f),
+                        defaultBorderColor = extendedColors.cardBorder,
+                        onClick = { selectedMode = BackupImportMode.REPLACE },
+                        modifier = Modifier.testTag("backup_import_mode_replace")
+                    )
+
+                    Text(
+                        text = "API Key AI yang tersimpan di perangkat ini tidak akan berubah.",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
             },
             confirmButton = {
                 TextButton(
                     onClick = {
                         val toRestore = snapshot
+                        val chosenMode = selectedMode
                         pendingRestoreSnapshot = null
                         isBusy = true
-                        onConfirmRestore(toRestore) { ok, message ->
+                        onConfirmRestore(toRestore, chosenMode) { ok, message ->
                             isBusy = false
                             feedback = ok to message
                         }
                     },
                     colors = ButtonDefaults.textButtonColors(
-                        contentColor = extendedColors.idealAccent
+                        contentColor = if (selectedMode == BackupImportMode.REPLACE) {
+                            extendedColors.dangerTint
+                        } else {
+                            extendedColors.idealAccent
+                        }
                     ),
                     modifier = Modifier.testTag("confirm_restore_backup_button")
                 ) {
-                    Text(stringResource(R.string.restore_confirm_action))
+                    Text(
+                        if (selectedMode == BackupImportMode.MERGE) {
+                            "Gabungkan"
+                        } else {
+                            stringResource(R.string.restore_confirm_action)
+                        }
+                    )
                 }
             },
             dismissButton = {
@@ -330,6 +381,53 @@ fun BackupRestoreCard(
                 }
             }
         )
+    }
+}
+
+@Composable
+private fun BackupImportModeOptionRow(
+    title: String,
+    subtitle: String,
+    selected: Boolean,
+    accentColor: androidx.compose.ui.graphics.Color,
+    selectedBg: androidx.compose.ui.graphics.Color,
+    borderColor: androidx.compose.ui.graphics.Color,
+    defaultBorderColor: androidx.compose.ui.graphics.Color,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = if (selected) selectedBg else MaterialTheme.colorScheme.background,
+        border = BorderStroke(1.dp, if (selected) borderColor else defaultBorderColor),
+        modifier = modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .clickable(onClick = onClick)
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            RadioButton(
+                selected = selected,
+                onClick = onClick,
+                colors = RadioButtonDefaults.colors(selectedColor = accentColor)
+            )
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = title,
+                    style = MaterialTheme.typography.labelLarge,
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+                Text(
+                    text = subtitle,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        }
     }
 }
 

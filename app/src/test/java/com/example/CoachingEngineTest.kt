@@ -2,7 +2,9 @@ package com.example
 
 import com.example.domain.CoachingEngine
 import com.example.domain.DateTimeHelper
+import com.example.model.AthleteProfile
 import com.example.model.DumbbellItem
+import com.example.model.IndonesianDayOfWeek
 import com.example.model.SessionSource
 import com.example.model.SportType
 import com.example.model.TodayStatus
@@ -210,5 +212,39 @@ class CoachingEngineTest {
         assertEquals(20, summary.last7Days[5].totalMinutes)
         assertEquals(20, summary.last7Days[5].strengthMinutes)
         assertEquals(29, summary.consistencyPercent) // 2/7 rounded -> 29%
+    }
+
+    @Test
+    fun smartStreakBridgesScheduledOffDaysWithoutBreakingAndResetsOnUnscheduledMiss() {
+        val today = DateTimeHelper.toLocalDate(nowMillis)
+        val yesterday = today.minusDays(1)
+        val twoDaysAgo = today.minusDays(2)
+        val threeDaysAgo = today.minusDays(3)
+
+        val offDayYesterday = IndonesianDayOfWeek.fromLocalDate(yesterday)
+        val profileWithOffDay = AthleteProfile(
+            routineOffDays = listOf(offDayYesterday)
+        )
+
+        // Trained today and 2 days ago; skipped yesterday (scheduled off-day) -> streak is 2
+        val bridgedSessions = listOf(
+            WorkoutSession("s_today", sportType = SportType.DUMBBELL, source = SessionSource.MANUAL, startedAtIso = DateTimeHelper.formatNowIso(nowMillis), durationMin = 30, rpe = 5),
+            WorkoutSession("s_2d", sportType = SportType.RUNNING, source = SessionSource.MANUAL, startedAtIso = DateTimeHelper.formatNowIso(nowMillis - 2 * oneDayMillis), durationMin = 25, rpe = 5)
+        )
+        val bridgedInsights = CoachingEngine.analyzeInsights(bridgedSessions, nowMillis, profileWithOffDay)
+        assertEquals(2, bridgedInsights.consecutiveActiveDays)
+
+        // Same sessions without off-day -> unscheduled miss resets streak to 1
+        val brokenInsights = CoachingEngine.analyzeInsights(bridgedSessions, nowMillis, AthleteProfile())
+        assertEquals(1, brokenInsights.consecutiveActiveDays)
+
+        // Unscheduled miss 2 days ago (not an off-day) still breaks older session at 3 days ago
+        val unscheduledGapSessions = listOf(
+            WorkoutSession("s_today", sportType = SportType.DUMBBELL, source = SessionSource.MANUAL, startedAtIso = DateTimeHelper.formatNowIso(nowMillis), durationMin = 30, rpe = 5),
+            WorkoutSession("s_3d", sportType = SportType.WALKING, source = SessionSource.MANUAL, startedAtIso = DateTimeHelper.formatNowIso(nowMillis - 3 * oneDayMillis), durationMin = 20, rpe = 3)
+        )
+        val partialStreak = CoachingEngine.analyzeInsights(unscheduledGapSessions, nowMillis, profileWithOffDay)
+        assertEquals(1, partialStreak.consecutiveActiveDays)
+        assertFalse(twoDaysAgo == threeDaysAgo)
     }
 }

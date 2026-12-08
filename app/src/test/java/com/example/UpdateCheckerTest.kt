@@ -2,8 +2,10 @@ package com.example
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.File
 
 class UpdateCheckerTest {
 
@@ -62,6 +64,10 @@ class UpdateCheckerTest {
             "https://github.com/kubukubukuku-max/Anti_mager_coach/releases/download/v1.2.0/app-debug.apk",
             available.apkUrl
         )
+        assertEquals(
+            "https://github.com/kubukubukuku-max/Anti_mager_coach/releases/download/v1.2.0/checksums.txt",
+            available.checksumUrl
+        )
     }
 
     @Test
@@ -109,5 +115,46 @@ class UpdateCheckerTest {
             currentVersion = "1.4.0"
         )
         assertTrue(result is UpdateCheckResult.Error)
+    }
+
+    @Test
+    fun parseSha256FromChecksumText_matchesExpectedFileOrSingleEntry() {
+        val sample = """
+            # SHA256 checksums
+            e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  other-file.zip
+            2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824 *app-release.apk
+        """.trimIndent()
+
+        assertEquals(
+            "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824",
+            UpdateChecker.parseSha256FromChecksumText(sample, "app-release.apk")
+        )
+        assertNull(UpdateChecker.parseSha256FromChecksumText("not-a-valid-checksum", "app-release.apk"))
+    }
+
+    @Test
+    fun verifyDownloadedApkChecksum_succeedsOnMatchAndFailsOnMismatch() {
+        val tempFile = File.createTempFile("apk-checksum-test", ".apk")
+        try {
+            tempFile.writeText("hello", Charsets.UTF_8)
+            val expectedSha256 = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
+
+            val validResult = UpdateChecker.verifyDownloadedApkChecksum(
+                apkFile = tempFile,
+                checksumText = "$expectedSha256  app-release.apk",
+                expectedFileName = "app-release.apk"
+            )
+            assertTrue(validResult.isSuccess)
+
+            val mismatchResult = UpdateChecker.verifyDownloadedApkChecksum(
+                apkFile = tempFile,
+                checksumText = "0000000000000000000000000000000000000000000000000000000000000000  app-release.apk",
+                expectedFileName = "app-release.apk"
+            )
+            assertTrue(mismatchResult.isFailure)
+            assertTrue(mismatchResult.exceptionOrNull()?.message?.contains("SHA-256") == true)
+        } finally {
+            tempFile.delete()
+        }
     }
 }

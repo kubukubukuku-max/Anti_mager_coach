@@ -3,6 +3,7 @@ package com.example.ui.components
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -23,6 +24,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.HelpOutline
 import androidx.compose.material.icons.rounded.Bedtime
 import androidx.compose.material.icons.rounded.CalendarMonth
+import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
@@ -38,6 +40,7 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -45,13 +48,18 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
@@ -68,6 +76,54 @@ import com.example.model.SportType
 import com.example.model.TodayStatus
 import com.example.model.WeeklySplitDay
 import com.example.ui.theme.AntiMagerTheme
+import kotlinx.coroutines.delay
+
+object WorkoutSetTimerParser {
+    private val INT_REGEX = Regex("\\d+")
+    private val DECIMAL_REGEX = Regex("(\\d+(?:[.,]\\d+)?)")
+
+    fun parseSetCount(rawSet: String?): Int {
+        val text = rawSet?.trim()?.lowercase().orEmpty()
+        if (text.isEmpty() || text == "-") return 0
+        val numbers = INT_REGEX.findAll(text)
+            .mapNotNull { it.value.toIntOrNull() }
+            .toList()
+        if (numbers.isEmpty()) return 0
+        val count = if (text.contains("-") || text.contains("–")) {
+            numbers.last()
+        } else {
+            numbers.first()
+        }
+        return count.coerceIn(0, 12)
+    }
+
+    fun parseRestSeconds(rawRest: String?): Int {
+        val text = rawRest?.trim()?.lowercase().orEmpty()
+        if (text.isEmpty() || text == "-") return 0
+        val numbers = DECIMAL_REGEX.findAll(text)
+            .mapNotNull { it.value.replace(',', '.').toDoubleOrNull() }
+            .toList()
+        if (numbers.isEmpty()) return 0
+        val baseValue = if (text.contains("-") || text.contains("–")) {
+            numbers.last()
+        } else {
+            numbers.first()
+        }
+        val seconds = if (text.contains("menit") || text.contains("mnt") || text.contains("min")) {
+            (baseValue * 60.0).toInt()
+        } else {
+            baseValue.toInt()
+        }
+        return seconds.coerceIn(0, 600)
+    }
+
+    fun formatRestSeconds(totalSeconds: Int): String {
+        val safe = totalSeconds.coerceAtLeast(0)
+        val mins = safe / 60
+        val secs = safe % 60
+        return "%02d:%02d".format(mins, secs)
+    }
+}
 
 /**
  * Banner Status Kesiapan Hari Ini di bagian atas layar Coach:
@@ -251,7 +307,36 @@ fun StructuredWorkoutProgramCard(
     modifier: Modifier = Modifier
 ) {
     val extendedColors = AntiMagerTheme.extendedColors
+    val haptic = LocalHapticFeedback.current
     val isRestMode = program.sportType == SportType.REST || program.estimasiMenit <= 0
+    val checkedSetsByExercise = remember(program.judulSesi, todayStatus) {
+        mutableStateMapOf<Int, Set<Int>>()
+    }
+    var activeRestExerciseName by remember(program.judulSesi, todayStatus) {
+        mutableStateOf<String?>(null)
+    }
+    var restRemainingSeconds by remember(program.judulSesi, todayStatus) {
+        mutableIntStateOf(0)
+    }
+    var restTotalSeconds by remember(program.judulSesi, todayStatus) {
+        mutableIntStateOf(0)
+    }
+    var timerSessionId by remember(program.judulSesi, todayStatus) {
+        mutableIntStateOf(0)
+    }
+
+    LaunchedEffect(timerSessionId) {
+        if (timerSessionId == 0) return@LaunchedEffect
+        while (restRemainingSeconds > 0) {
+            delay(1_000L)
+            if (restRemainingSeconds > 0) {
+                restRemainingSeconds -= 1
+                if (restRemainingSeconds == 0) {
+                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                }
+            }
+        }
+    }
     val accentColor = when {
         readinessStatus == ReadinessStatus.WAJIB_ISTIRAHAT -> extendedColors.dangerTint
         todayStatus == TodayStatus.TIRED || readinessStatus == ReadinessStatus.PEMULIHAN_AKTIF -> extendedColors.lightAccent
@@ -395,12 +480,55 @@ fun StructuredWorkoutProgramCard(
                         style = MaterialTheme.typography.titleSmall,
                         color = MaterialTheme.colorScheme.onSurface
                     )
+
+                    AnimatedVisibility(visible = activeRestExerciseName != null && restTotalSeconds > 0) {
+                        InlineRestTimerBar(
+                            exerciseName = activeRestExerciseName.orEmpty(),
+                            remainingSeconds = restRemainingSeconds,
+                            totalSeconds = restTotalSeconds,
+                            accentColor = accentColor,
+                            softContainer = softContainer,
+                            onAdd15Seconds = {
+                                restRemainingSeconds += 15
+                                restTotalSeconds += 15
+                                if (restRemainingSeconds == 15) {
+                                    timerSessionId++
+                                }
+                            },
+                            onDismiss = {
+                                restRemainingSeconds = 0
+                                restTotalSeconds = 0
+                                activeRestExerciseName = null
+                            }
+                        )
+                    }
+
                     program.daftarGerakan.forEachIndexed { index, exercise ->
+                        val setCount = if (isRestMode) 0 else WorkoutSetTimerParser.parseSetCount(exercise.set)
+                        val restSec = if (isRestMode) 0 else WorkoutSetTimerParser.parseRestSeconds(exercise.istirahatDetik)
+                        val checkedSets = checkedSetsByExercise[index] ?: emptySet()
                         StructuredExerciseRow(
                             index = index + 1,
                             exercise = exercise,
                             accentColor = accentColor,
                             softContainer = softContainer,
+                            setCount = setCount,
+                            checkedSets = checkedSets,
+                            onToggleSet = { setNumber ->
+                                val currentSet = checkedSetsByExercise[index] ?: emptySet()
+                                val wasChecked = setNumber in currentSet
+                                checkedSetsByExercise[index] = if (wasChecked) {
+                                    currentSet - setNumber
+                                } else {
+                                    currentSet + setNumber
+                                }
+                                if (!wasChecked && restSec > 0) {
+                                    activeRestExerciseName = exercise.namaGerakan
+                                    restRemainingSeconds = restSec
+                                    restTotalSeconds = restSec
+                                    timerSessionId++
+                                }
+                            },
                             onGuideClick = { onExerciseGuideClick(exercise.namaGerakan) }
                         )
                     }
@@ -494,6 +622,115 @@ fun StructuredWorkoutProgramCard(
     }
 }
 
+@Composable
+private fun InlineRestTimerBar(
+    exerciseName: String,
+    remainingSeconds: Int,
+    totalSeconds: Int,
+    accentColor: androidx.compose.ui.graphics.Color,
+    softContainer: androidx.compose.ui.graphics.Color,
+    onAdd15Seconds: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    val extendedColors = AntiMagerTheme.extendedColors
+    val progress = if (totalSeconds > 0) {
+        (remainingSeconds.toFloat() / totalSeconds.toFloat()).coerceIn(0f, 1f)
+    } else {
+        0f
+    }
+
+    Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = softContainer,
+        border = BorderStroke(1.dp, accentColor.copy(alpha = 0.35f)),
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("inline_rest_timer_bar")
+    ) {
+        Column(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Timer,
+                        contentDescription = null,
+                        tint = accentColor,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Text(
+                        text = if (remainingSeconds > 0) {
+                            "Istirahat ${WorkoutSetTimerParser.formatRestSeconds(remainingSeconds)} • $exerciseName"
+                        } else {
+                            "Selesai istirahat! Siap set berikutnya 💪"
+                        },
+                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                        color = MaterialTheme.colorScheme.onSurface,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    if (remainingSeconds > 0) {
+                        Surface(
+                            shape = RoundedCornerShape(8.dp),
+                            color = MaterialTheme.colorScheme.surface,
+                            border = BorderStroke(1.dp, extendedColors.cardBorder),
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .clickable(onClick = onAdd15Seconds)
+                        ) {
+                            Text(
+                                text = "+15d",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = accentColor,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                            )
+                        }
+                    }
+                    Surface(
+                        shape = RoundedCornerShape(8.dp),
+                        color = MaterialTheme.colorScheme.surface,
+                        border = BorderStroke(1.dp, extendedColors.cardBorder),
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .clickable(onClick = onDismiss)
+                    ) {
+                        Text(
+                            text = if (remainingSeconds > 0) "Lewati" else "Tutup",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                        )
+                    }
+                }
+            }
+
+            if (remainingSeconds > 0) {
+                LinearProgressIndicator(
+                    progress = { progress },
+                    color = accentColor,
+                    trackColor = MaterialTheme.colorScheme.surface.copy(alpha = 0.7f),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(4.dp)
+                        .clip(RoundedCornerShape(999.dp))
+                )
+            }
+        }
+    }
+}
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun StructuredExerciseRow(
@@ -501,6 +738,9 @@ private fun StructuredExerciseRow(
     exercise: PlannedExercise,
     accentColor: androidx.compose.ui.graphics.Color,
     softContainer: androidx.compose.ui.graphics.Color,
+    setCount: Int = 0,
+    checkedSets: Set<Int> = emptySet(),
+    onToggleSet: (Int) -> Unit = {},
     onGuideClick: () -> Unit
 ) {
     val extendedColors = AntiMagerTheme.extendedColors
@@ -583,6 +823,56 @@ private fun StructuredExerciseRow(
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
+                }
+
+                if (setCount > 0) {
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier.padding(top = 4.dp)
+                    ) {
+                        for (setNum in 1..setCount) {
+                            val isChecked = setNum in checkedSets
+                            Surface(
+                                shape = RoundedCornerShape(8.dp),
+                                color = if (isChecked) accentColor else MaterialTheme.colorScheme.surface,
+                                border = BorderStroke(
+                                    width = 1.dp,
+                                    color = if (isChecked) accentColor else extendedColors.cardBorder
+                                ),
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .clickable { onToggleSet(setNum) }
+                                    .testTag("exercise_${index}_set_$setNum")
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                ) {
+                                    if (isChecked) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Check,
+                                            contentDescription = null,
+                                            tint = MaterialTheme.colorScheme.onPrimary,
+                                            modifier = Modifier.size(12.dp)
+                                        )
+                                    }
+                                    Text(
+                                        text = "Set $setNum",
+                                        style = MaterialTheme.typography.labelSmall.copy(
+                                            fontWeight = if (isChecked) FontWeight.SemiBold else FontWeight.Medium
+                                        ),
+                                        color = if (isChecked) {
+                                            MaterialTheme.colorScheme.onPrimary
+                                        } else {
+                                            MaterialTheme.colorScheme.onSurfaceVariant
+                                        }
+                                    )
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }

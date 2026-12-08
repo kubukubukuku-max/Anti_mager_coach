@@ -187,16 +187,30 @@ class AiCoachServiceTest {
         )
         assertTrue(body.contains("\"model\":\"openai/gpt-oss-20b\""))
         assertTrue(body.contains("\"max_tokens\":4096"))
+        assertTrue(body.contains("\"temperature\":0.7"))
+        assertTrue(body.contains("\"reasoning_effort\":\"low\""))
         assertFalse(body.contains("response_format"))
 
-        val backupBody = AiCoachService.buildGroqRequestJson(
+        val jsonBody = AiCoachService.buildGroqRequestJson(
             model = "openai/gpt-oss-120b",
             systemPrompt = "System prompt",
-            userPrompt = "User prompt"
+            userPrompt = "User prompt",
+            expectJson = true
         )
-        assertTrue(backupBody.contains("\"model\":\"openai/gpt-oss-120b\""))
-        assertTrue(backupBody.contains("\"max_tokens\":4096"))
-        assertFalse(backupBody.contains("response_format"))
+        assertTrue(jsonBody.contains("\"model\":\"openai/gpt-oss-120b\""))
+        assertTrue(jsonBody.contains("\"max_tokens\":4096"))
+        assertTrue(jsonBody.contains("\"temperature\":0.4"))
+        assertTrue(jsonBody.contains("\"reasoning_effort\":\"low\""))
+        assertFalse(jsonBody.contains("response_format"))
+
+        val nonGptOssBody = AiCoachService.buildGroqRequestJson(
+            model = "qwen/qwen3-32b",
+            systemPrompt = "System prompt",
+            userPrompt = "User prompt",
+            expectJson = true
+        )
+        assertTrue(nonGptOssBody.contains("\"temperature\":0.4"))
+        assertFalse(nonGptOssBody.contains("reasoning_effort"))
     }
 
     @Test

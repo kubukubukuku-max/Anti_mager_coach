@@ -64,6 +64,7 @@ class WorkoutRepository(
     private val lastHealthSyncMillisKey = longPreferencesKey("health_last_auto_sync_millis")
     private val healthFullHistorySyncedKey = booleanPreferencesKey("health_full_history_synced_v1")
     private val healthChangesTokenKey = stringPreferencesKey("health_changes_token_v1")
+    private val healthWriteBackEnabledKey = booleanPreferencesKey("health_connect_write_back_enabled_v1")
     private val athleteProfileJsonKey = stringPreferencesKey("athlete_profile_json_v1")
     private val cachedDailyPlanJsonKey = stringPreferencesKey("cached_daily_coach_plan_json_v1")
 
@@ -105,6 +106,17 @@ class WorkoutRepository(
         .map { preferences ->
             preferences[lastHealthSyncMillisKey]?.takeIf { it > 0L }
         }
+
+    val healthConnectWriteBackEnabledFlow: Flow<Boolean> = safePreferencesFlow
+        .map { preferences ->
+            preferences[healthWriteBackEnabledKey] ?: false
+        }
+
+    suspend fun setHealthConnectWriteBackEnabled(enabled: Boolean) {
+        context.workoutDataStore.edit { prefs ->
+            prefs[healthWriteBackEnabledKey] = enabled
+        }
+    }
 
     val athleteProfileFlow: Flow<AthleteProfile> = safePreferencesFlow
         .map { preferences ->
@@ -177,6 +189,17 @@ class WorkoutRepository(
         evaluationDao.upsertAll(
             evaluations.distinctBy { it.id }.map { WorkoutEvaluationMapper.toEntity(it) }
         )
+    }
+
+    suspend fun mergeEvaluations(incoming: List<WorkoutEvaluation>): Int {
+        if (incoming.isEmpty()) return 0
+        val existingIds = evaluationDao.getAllEvaluationsOnce().map { it.id }.toSet()
+        val newOnes = incoming
+            .distinctBy { it.id }
+            .filter { it.id !in existingIds }
+        if (newOnes.isEmpty()) return 0
+        evaluationDao.upsertAll(newOnes.map { WorkoutEvaluationMapper.toEntity(it) })
+        return newOnes.size
     }
 
     suspend fun getHealthSyncMetadata(): HealthSyncMetadata {
@@ -337,6 +360,24 @@ class WorkoutRepository(
     suspend fun clearAllSessions() {
         ensureMigratedFromLegacyDataStore()
         workoutDao.deleteAll()
+    }
+
+    suspend fun mergeImportedSessions(incomingSessions: List<WorkoutSession>): Int {
+        if (incomingSessions.isEmpty()) return 0
+        ensureMigratedFromLegacyDataStore()
+        var addedCount = 0
+        for (item in incomingSessions) {
+            val hcId = item.externalId?.trim()?.takeIf { it.isNotEmpty() }
+            val existsByHc = hcId != null && workoutDao.findByHealthConnectId(hcId) != null
+            val existsById = workoutDao.findById(item.id) != null
+            if (!existsByHc && !existsById && item.durationMin > 0) {
+                val inserted = workoutDao.insertIgnore(WorkoutEntityMapper.toEntity(item))
+                if (inserted != -1L) {
+                    addedCount++
+                }
+            }
+        }
+        return addedCount
     }
 
     suspend fun replaceAllSessions(sessions: List<WorkoutSession>) {

@@ -128,6 +128,12 @@ fun CoachScreen(
         }
     }
 
+    val writeBackHealthConnectPermissionLauncher = rememberLauncherForActivityResult(
+        contract = viewModel.healthConnectManager.createPermissionRequestContract()
+    ) { grantedPermissions ->
+        viewModel.onHealthConnectWritePermissionResult(grantedPermissions)
+    }
+
     val healthConnectPermissionLauncher = rememberLauncherForActivityResult(
         contract = viewModel.healthConnectManager.createPermissionRequestContract()
     ) { grantedPermissions ->
@@ -637,6 +643,16 @@ fun CoachScreen(
             isSyncingHealthConnect = uiState.isSyncingHealthConnect,
             healthConnectStatusMessage = uiState.healthConnectStatusMessage,
             lastHealthAutoSyncMillis = uiState.lastHealthAutoSyncMillis,
+            healthConnectWriteBackEnabled = uiState.healthConnectWriteBackEnabled,
+            onToggleHealthConnectWriteBack = { enabled ->
+                viewModel.setHealthConnectWriteBackEnabled(enabled) { writePerms ->
+                    try {
+                        writeBackHealthConnectPermissionLauncher.launch(writePerms)
+                    } catch (_: Throwable) {
+                        // Ignore if Health Connect permission screen cannot be opened
+                    }
+                }
+            },
             onSyncHealthConnect = {
                 viewModel.triggerHealthConnectSync(
                     onPermissionsNeeded = { requiredPermissions ->
@@ -660,8 +676,8 @@ fun CoachScreen(
             onDismiss = { showSettingsSheet = false },
             onBuildBackupJson = { viewModel.buildFullBackupJson() },
             onParseBackupJson = { raw -> viewModel.parseBackupJson(raw) },
-            onRestoreFromBackup = { snapshot, callback ->
-                viewModel.restoreFromBackup(snapshot, callback)
+            onRestoreFromBackup = { snapshot, mode, callback ->
+                viewModel.restoreFromBackup(snapshot, mode, callback)
             },
             onExportJson = { onReady -> viewModel.exportSessionsJson(onReady) },
             onImportJson = { raw, callback -> viewModel.importSessionsJson(raw, callback) },

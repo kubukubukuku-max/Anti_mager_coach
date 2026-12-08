@@ -12,11 +12,15 @@ import androidx.health.connect.client.permission.HealthPermission
 import androidx.health.connect.client.records.DistanceRecord
 import androidx.health.connect.client.records.ExerciseSessionRecord
 import androidx.health.connect.client.records.HeartRateRecord
+import androidx.health.connect.client.records.SleepSessionRecord
+import androidx.health.connect.client.records.StepsRecord
 import androidx.health.connect.client.records.TotalCaloriesBurnedRecord
+import androidx.health.connect.client.records.metadata.Metadata
 import androidx.health.connect.client.request.AggregateRequest
 import androidx.health.connect.client.request.ChangesTokenRequest
 import androidx.health.connect.client.request.ReadRecordsRequest
 import androidx.health.connect.client.time.TimeRangeFilter
+import com.example.domain.DateTimeHelper
 import com.example.model.SessionSource
 import com.example.model.SportType
 import com.example.model.WorkoutSession
@@ -40,6 +44,15 @@ data class HealthSyncResult(
     val usedChangesApi: Boolean
 )
 
+data class HealthRecoverySummary(
+    val todaySteps: Long? = null,
+    val avgStepsLast7Days: Long? = null,
+    val lastNightSleepMinutes: Int? = null
+) {
+    val hasAnyMetric: Boolean
+        get() = todaySteps != null || avgStepsLast7Days != null || lastNightSleepMinutes != null
+}
+
 class HealthConnectManager(private val context: Context) {
 
     /**
@@ -52,11 +65,19 @@ class HealthConnectManager(private val context: Context) {
     )
 
     /**
-     * Optional metric permissions that enrich workout records when granted.
+     * Optional metric permissions that enrich workout records and AI recovery context when granted.
      */
     val optionalMetricPermissions: Set<String> = setOf(
-        HealthPermission.getReadPermission(TotalCaloriesBurnedRecord::class)
+        HealthPermission.getReadPermission(TotalCaloriesBurnedRecord::class),
+        HealthPermission.getReadPermission(StepsRecord::class),
+        HealthPermission.getReadPermission(SleepSessionRecord::class)
     )
+
+    /**
+     * Optional permission for writing completed in-app sessions back to Health Connect.
+     */
+    val writeExercisePermission: String =
+        HealthPermission.getWritePermission(ExerciseSessionRecord::class)
 
     fun checkAvailability(): HealthConnectAvailability {
         return try {
@@ -170,6 +191,115 @@ class HealthConnectManager(private val context: Context) {
         } catch (_: Throwable) {
             false
         }
+    }
+
+    suspend fun hasWriteExercisePermission(): Boolean {
+        val client = getClientOrNull() ?: return false
+        return try {
+            val granted = client.permissionController.getGrantedPermissions()
+            writeExercisePermission in granted
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    /**
+     * Reads optional daily steps (today + 7-day average) and recent sleep duration from
+     * Health Connect when granted, returning null fields safely otherwise.
+     */
+    suspend fun readRecoverySummary(
+        nowInstant: Instant = Instant.now(),
+        zoneId: ZoneId = ZoneId.systemDefault()
+    ): HealthRecoverySummary {
+        val client = getClientOrNull() ?: return HealthRecoverySummary()
+        val granted = runCatching {
+            client.permissionController.getGrantedPermissions()
+        }.getOrDefault(emptySet())
+
+        val todayStart = nowInstant.atZone(zoneId).toLocalDate().atStartOfDay(zoneId).toInstant()
+        val sevenDaysStart = todayStart.minus(6, ChronoUnit.DAYS)
+
+        var todaySteps: Long? = null
+        var avgSteps7d: Long? = null
+        if (HealthPermission.getReadPermission(StepsRecord::class) in granted) {
+            todaySteps = runCatching {
+                val agg = client.aggregate(
+                    AggregateRequest(
+                        metrics = setOf(StepsRecord.COUNT_TOTAL),
+                        timeRangeFilter = TimeRangeFilter.between(todayStart, nowInstant)
+                    )
+                )
+                agg[StepsRecord.COUNT_TOTAL]?.takeIf { it > 0L }
+            }.getOrNull()
+
+            avgSteps7d = runCatching {
+                val agg = client.aggregate(
+                    AggregateRequest(
+                        metrics = setOf(StepsRecord.COUNT_TOTAL),
+                        timeRangeFilter = TimeRangeFilter.between(sevenDaysStart, nowInstant)
+                    )
+                )
+                agg[StepsRecord.COUNT_TOTAL]
+                    ?.let { it / 7L }
+                    ?.takeIf { it > 0L }
+            }.getOrNull()
+        }
+
+        var lastNightSleepMinutes: Int? = null
+        if (HealthPermission.getReadPermission(SleepSessionRecord::class) in granted) {
+            val sleepWindowStart = todayStart.minus(6, ChronoUnit.HOURS)
+            lastNightSleepMinutes = runCatching {
+                val agg = client.aggregate(
+                    AggregateRequest(
+                        metrics = setOf(SleepSessionRecord.SLEEP_DURATION_TOTAL),
+                        timeRangeFilter = TimeRangeFilter.between(sleepWindowStart, nowInstant)
+                    )
+                )
+                agg[SleepSessionRecord.SLEEP_DURATION_TOTAL]
+                    ?.toMinutes()
+                    ?.toInt()
+                    ?.takeIf { it in 15..1440 }
+            }.getOrNull()
+        }
+
+        return HealthRecoverySummary(
+            todaySteps = todaySteps,
+            avgStepsLast7Days = avgSteps7d,
+            lastNightSleepMinutes = lastNightSleepMinutes
+        )
+    }
+
+    /**
+     * Writes an in-app completed [WorkoutSession] into Health Connect when write permission is granted.
+     */
+    suspend fun writeExerciseSession(session: WorkoutSession): Boolean {
+        if (session.source == SessionSource.HEALTH) return false
+        val client = getClientOrNull() ?: return false
+        if (!hasWriteExercisePermission()) return false
+
+        return runCatching {
+            val startMillis = DateTimeHelper.parseIsoToMillis(session.startedAtIso)
+                ?: System.currentTimeMillis()
+            val startInstant = Instant.ofEpochMilli(startMillis)
+            val safeDurationMin = session.durationMin.coerceIn(1, 1440)
+            val endInstant = startInstant.plus(safeDurationMin.toLong(), ChronoUnit.MINUTES)
+            val zoneId = ZoneId.systemDefault()
+            val startOffset = zoneId.rules.getOffset(startInstant)
+            val endOffset = zoneId.rules.getOffset(endInstant)
+
+            val record = ExerciseSessionRecord(
+                startTime = startInstant,
+                startZoneOffset = startOffset,
+                endTime = endInstant,
+                endZoneOffset = endOffset,
+                metadata = Metadata.manualEntry(),
+                exerciseType = mapSportTypeToExerciseType(session.sportType),
+                title = "Anti-Mager: ${session.sportType.displayName}",
+                notes = session.notes
+            )
+            client.insertRecords(listOf(record))
+            true
+        }.getOrDefault(false)
     }
 
     /**
@@ -493,6 +623,16 @@ class HealthConnectManager(private val context: Context) {
                 ExerciseSessionRecord.EXERCISE_TYPE_YOGA -> SportType.REST
 
                 else -> SportType.WALKING
+            }
+        }
+
+        fun mapSportTypeToExerciseType(sportType: SportType): Int {
+            return when (sportType) {
+                SportType.RUNNING -> ExerciseSessionRecord.EXERCISE_TYPE_RUNNING
+                SportType.BADMINTON -> ExerciseSessionRecord.EXERCISE_TYPE_BADMINTON
+                SportType.WALKING -> ExerciseSessionRecord.EXERCISE_TYPE_WALKING
+                SportType.DUMBBELL -> ExerciseSessionRecord.EXERCISE_TYPE_STRENGTH_TRAINING
+                SportType.REST -> ExerciseSessionRecord.EXERCISE_TYPE_STRETCHING
             }
         }
     }

@@ -85,4 +85,28 @@ class HealthConnectMappingTest {
         val yesterdayFormatted = DateTimeHelper.formatLastSyncTimestamp(now - 86_400_000L, now)
         assertTrue(yesterdayFormatted.startsWith("Kemarin, "))
     }
+
+    @Test
+    fun mapSportTypeToExerciseType_mapsAllSupportedSportsForWriteBack() {
+        assertEquals(
+            ExerciseSessionRecord.EXERCISE_TYPE_RUNNING,
+            HealthConnectManager.mapSportTypeToExerciseType(SportType.RUNNING)
+        )
+        assertEquals(
+            ExerciseSessionRecord.EXERCISE_TYPE_BADMINTON,
+            HealthConnectManager.mapSportTypeToExerciseType(SportType.BADMINTON)
+        )
+        assertEquals(
+            ExerciseSessionRecord.EXERCISE_TYPE_WALKING,
+            HealthConnectManager.mapSportTypeToExerciseType(SportType.WALKING)
+        )
+        assertEquals(
+            ExerciseSessionRecord.EXERCISE_TYPE_STRENGTH_TRAINING,
+            HealthConnectManager.mapSportTypeToExerciseType(SportType.DUMBBELL)
+        )
+        assertEquals(
+            ExerciseSessionRecord.EXERCISE_TYPE_STRETCHING,
+            HealthConnectManager.mapSportTypeToExerciseType(SportType.REST)
+        )
+    }
 }

@@ -80,6 +80,7 @@ import androidx.compose.ui.unit.dp
 import com.example.AiProvider
 import com.example.R
 import com.example.data.AppBackupSnapshot
+import com.example.data.BackupImportMode
 import com.example.data.ReminderSettings
 import com.example.domain.DateTimeHelper
 import com.example.health.HealthConnectAvailability
@@ -122,12 +123,14 @@ fun SettingsSyncBottomSheet(
     isSyncingHealthConnect: Boolean,
     healthConnectStatusMessage: String?,
     lastHealthAutoSyncMillis: Long? = null,
+    healthConnectWriteBackEnabled: Boolean = false,
+    onToggleHealthConnectWriteBack: (Boolean) -> Unit = {},
     onSyncHealthConnect: () -> Unit,
     onInstallHealthConnect: () -> Unit,
     onDismiss: () -> Unit,
     onBuildBackupJson: () -> String,
     onParseBackupJson: (String) -> Result<AppBackupSnapshot>,
-    onRestoreFromBackup: (AppBackupSnapshot, (Boolean, String) -> Unit) -> Unit,
+    onRestoreFromBackup: (AppBackupSnapshot, BackupImportMode, (Boolean, String) -> Unit) -> Unit,
     onExportJson: (onReady: (String) -> Unit) -> Unit,
     onImportJson: (String, (Boolean, String) -> Unit) -> Unit,
     onClearAll: () -> Unit,
@@ -230,6 +233,8 @@ fun SettingsSyncBottomSheet(
                 isSyncing = isSyncingHealthConnect,
                 statusMessage = healthConnectStatusMessage,
                 lastAutoSyncMillis = lastHealthAutoSyncMillis,
+                writeBackEnabled = healthConnectWriteBackEnabled,
+                onToggleWriteBack = onToggleHealthConnectWriteBack,
                 onSyncClick = onSyncHealthConnect,
                 onInstallClick = onInstallHealthConnect
             )
@@ -1135,6 +1140,8 @@ private fun HealthConnectSyncCard(
     isSyncing: Boolean,
     statusMessage: String?,
     lastAutoSyncMillis: Long?,
+    writeBackEnabled: Boolean = false,
+    onToggleWriteBack: (Boolean) -> Unit = {},
     onSyncClick: () -> Unit,
     onInstallClick: () -> Unit
 ) {
@@ -1311,6 +1318,48 @@ private fun HealthConnectSyncCard(
                         Text(
                             text = stringResource(R.string.action_sync_health_connect),
                             style = MaterialTheme.typography.labelLarge
+                        )
+                    }
+                }
+            }
+
+            if (availability == HealthConnectAvailability.AVAILABLE) {
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = extendedColors.warmSandSurface,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .padding(end = 10.dp)
+                        ) {
+                            Text(
+                                text = "Simpan Sesi ke Health Connect",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            Text(
+                                text = "Catat otomatis sesi latihan yang diselesaikan di aplikasi ini ke Health Connect.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Switch(
+                            checked = writeBackEnabled,
+                            onCheckedChange = onToggleWriteBack,
+                            colors = SwitchDefaults.colors(
+                                checkedThumbColor = MaterialTheme.colorScheme.onPrimary,
+                                checkedTrackColor = extendedColors.idealAccent
+                            ),
+                            modifier = Modifier.testTag("health_connect_write_back_switch")
                         )
                     }
                 }

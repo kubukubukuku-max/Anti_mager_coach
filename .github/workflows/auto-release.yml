@@ -44,6 +44,15 @@ jobs:
           test -s app/release.jks || { echo "Gagal mendekode app/release.jks dari KEYSTORE_BASE64 (file 0 byte)."; exit 1; }
           keytool -list -keystore app/release.jks -storepass "$KEYSTORE_PASSWORD" -alias "$KEY_ALIAS" >/dev/null
 
+      - name: Run Unit Tests
+        run: |
+          if [ -f ./gradlew ]; then
+            chmod +x ./gradlew
+            ./gradlew testDebugUnitTest
+          else
+            gradle testDebugUnitTest
+          fi
+
       - name: Build Signed Release APK
         env:
           KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
@@ -106,6 +115,9 @@ jobs:
           echo "$JARSIGNER_OUT"
           echo "$JARSIGNER_OUT" | grep -q "jar verified."
 
+          (cd "$(dirname "$APK_PATH")" && sha256sum "$(basename "$APK_PATH")" > checksums.txt)
+          cat app/build/outputs/apk/release/checksums.txt
+
       - name: Clean up keystore files
         if: always()
         run: |
@@ -148,5 +160,6 @@ jobs:
           fail_on_unmatched_files: true
           files: |
             app/build/outputs/apk/release/app-release.apk
+            app/build/outputs/apk/release/checksums.txt
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

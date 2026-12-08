@@ -1,6 +1,7 @@
 package com.example
 
 import com.example.data.AppBackupCodec
+import com.example.data.BackupImportMode
 import com.example.data.ReminderSettings
 import com.example.model.AthleteGoal
 import com.example.model.AthleteProfile
@@ -214,5 +215,78 @@ class AppBackupCodecTest {
         assertTrue(restored.athleteProfile.routineOffDays.isEmpty())
         assertEquals("", restored.athleteProfile.temporaryAgendaNote)
         assertTrue(restored.workoutEvaluations.isEmpty())
+    }
+
+    @Test
+    fun mergeSessionsAndEvaluationsDeduplicateByIdAndExternalId() {
+        val existingSessions = listOf(
+            WorkoutSession(
+                id = "s-local-1",
+                externalId = "hc-100",
+                sportType = SportType.RUNNING,
+                source = SessionSource.HEALTH,
+                startedAtIso = "2026-12-01T07:00:00Z",
+                durationMin = 30,
+                rpe = 6
+            )
+        )
+        val incomingSessions = listOf(
+            // Duplicate by id
+            WorkoutSession(
+                id = "s-local-1",
+                externalId = null,
+                sportType = SportType.RUNNING,
+                source = SessionSource.MANUAL,
+                startedAtIso = "2026-12-01T07:00:00Z",
+                durationMin = 30,
+                rpe = 5
+            ),
+            // Duplicate by externalId even with different local id
+            WorkoutSession(
+                id = "s-other-id",
+                externalId = "hc-100",
+                sportType = SportType.RUNNING,
+                source = SessionSource.HEALTH,
+                startedAtIso = "2026-12-01T07:00:00Z",
+                durationMin = 30,
+                rpe = 5
+            ),
+            // genuinely new session
+            WorkoutSession(
+                id = "s-new-2",
+                externalId = "hc-200",
+                sportType = SportType.DUMBBELL,
+                source = SessionSource.MANUAL,
+                startedAtIso = "2026-12-02T07:00:00Z",
+                durationMin = 25,
+                rpe = 7
+            )
+        )
+
+        val (mergedSessions, addedCount) = AppBackupCodec.mergeSessions(existingSessions, incomingSessions)
+        assertEquals(1, addedCount)
+        assertEquals(2, mergedSessions.size)
+        assertEquals("s-new-2", mergedSessions.first().id)
+
+        val existingEval = WorkoutEvaluation(
+            id = "e-1",
+            evaluatedAtIso = "2026-12-01T08:00:00Z",
+            evaluatedAtMillis = 1_000L,
+            sessionTitle = "Run",
+            focusMuscle = "Kaki",
+            sportType = SportType.RUNNING,
+            durationMin = 30,
+            modeUsed = TodayStatus.FRESH,
+            rating = RpeFeedbackRating.JUST_RIGHT
+        )
+        val dupEval = existingEval.copy(rating = RpeFeedbackRating.TOO_HARD)
+        val newEval = existingEval.copy(id = "e-2", evaluatedAtMillis = 2_000L, sessionTitle = "Push")
+
+        val mergedEvals = AppBackupCodec.mergeEvaluations(listOf(existingEval), listOf(dupEval, newEval))
+        assertEquals(2, mergedEvals.size)
+        assertEquals("e-2", mergedEvals.first().id)
+        assertEquals(RpeFeedbackRating.JUST_RIGHT, mergedEvals.last().rating)
+        assertEquals(BackupImportMode.MERGE.name, "MERGE")
+        assertEquals(BackupImportMode.REPLACE.name, "REPLACE")
     }
 }
