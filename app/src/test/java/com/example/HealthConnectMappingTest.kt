@@ -109,4 +109,14 @@ class HealthConnectMappingTest {
             HealthConnectManager.mapSportTypeToExerciseType(SportType.REST)
         )
     }
+
+    @Test
+    fun isOwnAppOriginDetectsOwnPackageCaseInsensitively() {
+        val ownPkg = "com.aistudio.antimager.kqxmpz"
+        assertTrue(HealthConnectManager.isOwnAppOrigin(ownPkg, ownPkg))
+        assertTrue(HealthConnectManager.isOwnAppOrigin("COM.AISTUDIO.ANTIMAGER.KQXMPZ", ownPkg))
+        assertFalse(HealthConnectManager.isOwnAppOrigin("com.strava", ownPkg))
+        assertFalse(HealthConnectManager.isOwnAppOrigin(null, ownPkg))
+        assertFalse(HealthConnectManager.isOwnAppOrigin("   ", ownPkg))
+    }
 }

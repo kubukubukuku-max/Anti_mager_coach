@@ -128,7 +128,7 @@ fun SettingsSyncBottomSheet(
     onSyncHealthConnect: () -> Unit,
     onInstallHealthConnect: () -> Unit,
     onDismiss: () -> Unit,
-    onBuildBackupJson: () -> String,
+    onBuildBackupJson: suspend () -> String,
     onParseBackupJson: (String) -> Result<AppBackupSnapshot>,
     onRestoreFromBackup: (AppBackupSnapshot, BackupImportMode, (Boolean, String) -> Unit) -> Unit,
     onExportJson: (onReady: (String) -> Unit) -> Unit,
@@ -546,7 +546,7 @@ private data class CloudStatusVisual(
 )
 
 @Composable
-private fun CloudAccountSyncCard(
+internal fun CloudAccountSyncCard(
     userDisplayName: String?,
     userEmail: String?,
     totalSessionsCount: Int,
@@ -714,7 +714,7 @@ private fun CloudAccountSyncCard(
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun DailyReminderCard(
+internal fun DailyReminderCard(
     reminderSettings: ReminderSettings,
     onToggleEnabled: (Boolean) -> Unit,
     onChangeTime: (hour: Int, minute: Int) -> Unit,
@@ -963,7 +963,7 @@ private fun DailyReminderCard(
 }
 
 @Composable
-private fun ThemeSelectorCard(
+internal fun ThemeSelectorCard(
     currentMode: AppThemeMode,
     onSelectMode: (AppThemeMode) -> Unit
 ) {
@@ -1135,7 +1135,7 @@ private fun ThemeOptionTile(
 }
 
 @Composable
-private fun HealthConnectSyncCard(
+internal fun HealthConnectSyncCard(
     availability: HealthConnectAvailability,
     isSyncing: Boolean,
     statusMessage: String?,

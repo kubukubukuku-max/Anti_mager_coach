@@ -55,6 +55,7 @@ data class AppBackupSnapshot(
     val preferences: BackupPreferences = BackupPreferences(),
     val workoutSessions: List<WorkoutSession> = emptyList(),
     val workoutEvaluations: List<WorkoutEvaluation> = emptyList(),
+    val hasEvaluationsSection: Boolean = false,
     val hasPreferencesSection: Boolean = true
 ) {
     companion object {
@@ -100,8 +101,8 @@ object AppBackupCodec {
         athleteProfile: AthleteProfile = AthleteProfile(),
         workoutEvaluations: List<WorkoutEvaluation> = emptyList()
     ): AppBackupSnapshot {
-        val rhythm = CoachingEngine.computeWeeklyRhythm(sessions, nowMillis)
-        val insights = CoachingEngine.analyzeInsights(sessions, nowMillis)
+        val rhythm = CoachingEngine.computeWeeklyRhythm(sessions, nowMillis, athleteProfile)
+        val insights = CoachingEngine.analyzeInsights(sessions, nowMillis, athleteProfile)
         val sortedSessions = sessions.sortedByDescending {
             DateTimeHelper.parseIsoToMillis(it.startedAtIso) ?: 0L
         }
@@ -127,6 +128,7 @@ object AppBackupCodec {
             ),
             workoutSessions = sortedSessions,
             workoutEvaluations = sortedEvals,
+            hasEvaluationsSection = true,
             hasPreferencesSection = true
         )
     }
@@ -232,9 +234,7 @@ object AppBackupCodec {
             put("athleteProfile", athleteProfileMap)
             put("preferences", prefsMap)
             put("workoutSessions", sessionsList)
-            if (evaluationsList.isNotEmpty()) {
-                put("workoutEvaluations", evaluationsList)
-            }
+            put("workoutEvaluations", evaluationsList)
         }
 
         return mapAdapter.toJson(root)
@@ -352,10 +352,12 @@ object AppBackupCodec {
 
         val rawEvals = root["workoutEvaluations"] as? List<*>
         val evaluations = if (rawEvals != null) parseEvaluationsList(rawEvals) else emptyList()
+        val parsedSchemaVersion = numberToInt(root["schemaVersion"], AppBackupSnapshot.CURRENT_SCHEMA_VERSION)
+        val hasEvaluationsSection = root.containsKey("workoutEvaluations") || parsedSchemaVersion >= 2
 
         return Result.success(
             AppBackupSnapshot(
-                schemaVersion = numberToInt(root["schemaVersion"], AppBackupSnapshot.CURRENT_SCHEMA_VERSION),
+                schemaVersion = parsedSchemaVersion,
                 appName = (root["appName"] as? String)?.ifBlank { "Anti-Mager Coach" } ?: "Anti-Mager Coach",
                 appVersion = (root["appVersion"] as? String).orEmpty(),
                 exportedAtIso = (root["exportedAtIso"] as? String).orEmpty(),
@@ -365,6 +367,7 @@ object AppBackupCodec {
                 preferences = preferences,
                 workoutSessions = sessions,
                 workoutEvaluations = evaluations,
+                hasEvaluationsSection = hasEvaluationsSection,
                 hasPreferencesSection = hasPrefs
             )
         )
@@ -406,6 +409,9 @@ object AppBackupCodec {
             }
             if (session.avgHr != null) {
                 put("avgHr", session.avgHr)
+            }
+            if (session.caloriesKcal != null) {
+                put("caloriesKcal", session.caloriesKcal)
             }
             put("rpe", session.rpe)
             if (!session.notes.isNullOrBlank()) {
@@ -463,6 +469,7 @@ object AppBackupCodec {
                 ?.takeIf { !it.isNaN() && it > 0.0 && it <= 500.0 }
 
             val avgHr = numberToIntOrNull(obj["avgHr"])?.takeIf { it in 30..240 }
+            val caloriesKcal = numberToIntOrNull(obj["caloriesKcal"])?.takeIf { it in 1..20_000 }
             val rpe = numberToInt(obj["rpe"], 5).coerceIn(1, 10)
             val notes = (obj["notes"] as? String)?.trim()?.take(500)?.takeIf { it.isNotEmpty() }
 
@@ -498,6 +505,7 @@ object AppBackupCodec {
                     durationMin = durationMin.coerceIn(1, 1440),
                     distanceKm = distanceKm,
                     avgHr = avgHr,
+                    caloriesKcal = caloriesKcal,
                     rpe = rpe,
                     notes = notes,
                     dumbbellItems = dumbbellItems

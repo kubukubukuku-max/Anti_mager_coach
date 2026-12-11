@@ -5,6 +5,7 @@ import com.example.domain.DateTimeHelper
 import com.example.model.AthleteProfile
 import com.example.model.DumbbellItem
 import com.example.model.IndonesianDayOfWeek
+import com.example.model.ReadinessStatus
 import com.example.model.SessionSource
 import com.example.model.SportType
 import com.example.model.TodayStatus
@@ -226,16 +227,19 @@ class CoachingEngineTest {
             routineOffDays = listOf(offDayYesterday)
         )
 
-        // Trained today and 2 days ago; skipped yesterday (scheduled off-day) -> streak is 2
+        // Trained today and 2 days ago; skipped yesterday (scheduled off-day) -> smartStreak is 2, strict consecutive is 1
         val bridgedSessions = listOf(
             WorkoutSession("s_today", sportType = SportType.DUMBBELL, source = SessionSource.MANUAL, startedAtIso = DateTimeHelper.formatNowIso(nowMillis), durationMin = 30, rpe = 5),
             WorkoutSession("s_2d", sportType = SportType.RUNNING, source = SessionSource.MANUAL, startedAtIso = DateTimeHelper.formatNowIso(nowMillis - 2 * oneDayMillis), durationMin = 25, rpe = 5)
         )
         val bridgedInsights = CoachingEngine.analyzeInsights(bridgedSessions, nowMillis, profileWithOffDay)
-        assertEquals(2, bridgedInsights.consecutiveActiveDays)
+        assertEquals(2, bridgedInsights.smartStreakDays)
+        assertEquals(1, bridgedInsights.consecutiveActiveDays)
+        assertEquals(2, CoachingEngine.computeWeeklyRhythm(bridgedSessions, nowMillis, profileWithOffDay).smartStreakDays)
 
-        // Same sessions without off-day -> unscheduled miss resets streak to 1
+        // Same sessions without off-day -> unscheduled miss resets smart streak to 1
         val brokenInsights = CoachingEngine.analyzeInsights(bridgedSessions, nowMillis, AthleteProfile())
+        assertEquals(1, brokenInsights.smartStreakDays)
         assertEquals(1, brokenInsights.consecutiveActiveDays)
 
         // Unscheduled miss 2 days ago (not an off-day) still breaks older session at 3 days ago
@@ -244,7 +248,61 @@ class CoachingEngineTest {
             WorkoutSession("s_3d", sportType = SportType.WALKING, source = SessionSource.MANUAL, startedAtIso = DateTimeHelper.formatNowIso(nowMillis - 3 * oneDayMillis), durationMin = 20, rpe = 3)
         )
         val partialStreak = CoachingEngine.analyzeInsights(unscheduledGapSessions, nowMillis, profileWithOffDay)
+        assertEquals(1, partialStreak.smartStreakDays)
         assertEquals(1, partialStreak.consecutiveActiveDays)
         assertFalse(twoDaysAgo == threeDaysAgo)
+    }
+
+    @Test
+    fun smartStreakBridgedByOffDayDoesNotTriggerOvertrainingWhileUninterruptedFiveDaysDoes() {
+        val today = DateTimeHelper.toLocalDate(nowMillis)
+        val offDay = today.minusDays(2)
+        val profileWithOffDay = AthleteProfile(
+            routineOffDays = listOf(IndonesianDayOfWeek.fromLocalDate(offDay))
+        )
+
+        // 5 active days separated by a routine off-day 2 days ago (1, 3, 4, 5, 6 days ago)
+        val bridgedFiveActiveDays = listOf(1, 3, 4, 5, 6).map { dayOffset ->
+            WorkoutSession(
+                id = "b_$dayOffset",
+                sportType = if (dayOffset % 2 == 0) SportType.DUMBBELL else SportType.WALKING,
+                source = SessionSource.MANUAL,
+                startedAtIso = DateTimeHelper.formatNowIso(nowMillis - dayOffset * oneDayMillis),
+                durationMin = 25,
+                rpe = 5
+            )
+        }
+
+        val bridgedInsights = CoachingEngine.analyzeInsights(bridgedFiveActiveDays, nowMillis, profileWithOffDay)
+        assertEquals(5, bridgedInsights.smartStreakDays)
+        assertEquals(1, bridgedInsights.consecutiveActiveDays)
+
+        val bridgedPlan = CoachingEngine.generateUnifiedDailyPlan(
+            sessions = bridgedFiveActiveDays,
+            athleteProfile = profileWithOffDay,
+            nowMillis = nowMillis
+        )
+        assertEquals(ReadinessStatus.SIAP_LATIHAN, bridgedPlan.readinessStatus)
+
+        // 5 uninterrupted consecutive active days (1..5 days ago) MUST trigger WAJIB_ISTIRAHAT
+        val uninterruptedFiveDays = (1..5).map { dayOffset ->
+            WorkoutSession(
+                id = "u_$dayOffset",
+                sportType = if (dayOffset % 2 == 0) SportType.DUMBBELL else SportType.WALKING,
+                source = SessionSource.MANUAL,
+                startedAtIso = DateTimeHelper.formatNowIso(nowMillis - dayOffset * oneDayMillis),
+                durationMin = 25,
+                rpe = 5
+            )
+        }
+        val uninterruptedInsights = CoachingEngine.analyzeInsights(uninterruptedFiveDays, nowMillis, AthleteProfile())
+        assertEquals(5, uninterruptedInsights.consecutiveActiveDays)
+
+        val overtrainedPlan = CoachingEngine.generateUnifiedDailyPlan(
+            sessions = uninterruptedFiveDays,
+            athleteProfile = AthleteProfile(),
+            nowMillis = nowMillis
+        )
+        assertEquals(ReadinessStatus.WAJIB_ISTIRAHAT, overtrainedPlan.readinessStatus)
     }
 }

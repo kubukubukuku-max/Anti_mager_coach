@@ -270,12 +270,13 @@ class HealthConnectManager(private val context: Context) {
     }
 
     /**
-     * Writes an in-app completed [WorkoutSession] into Health Connect when write permission is granted.
+     * Writes an in-app completed [WorkoutSession] into Health Connect when write permission is granted,
+     * returning the inserted Health Connect record ID (or `null` if skipped/failed).
      */
-    suspend fun writeExerciseSession(session: WorkoutSession): Boolean {
-        if (session.source == SessionSource.HEALTH) return false
-        val client = getClientOrNull() ?: return false
-        if (!hasWriteExercisePermission()) return false
+    suspend fun writeExerciseSession(session: WorkoutSession): String? {
+        if (session.source == SessionSource.HEALTH) return null
+        val client = getClientOrNull() ?: return null
+        if (!hasWriteExercisePermission()) return null
 
         return runCatching {
             val startMillis = DateTimeHelper.parseIsoToMillis(session.startedAtIso)
@@ -297,9 +298,9 @@ class HealthConnectManager(private val context: Context) {
                 title = "Anti-Mager: ${session.sportType.displayName}",
                 notes = session.notes
             )
-            client.insertRecords(listOf(record))
-            true
-        }.getOrDefault(false)
+            val response = client.insertRecords(listOf(record))
+            response.recordIdsList.firstOrNull()?.takeIf { it.isNotBlank() }
+        }.getOrNull()
     }
 
     /**
@@ -480,6 +481,9 @@ class HealthConnectManager(private val context: Context) {
         client: HealthConnectClient,
         record: ExerciseSessionRecord
     ): WorkoutSession? {
+        if (isOwnAppOrigin(record.metadata.dataOrigin.packageName, context.packageName)) {
+            return null
+        }
         val sportType = mapExerciseTypeToSportType(record.exerciseType) ?: return null
         val durationMin = Duration.between(record.startTime, record.endTime)
             .toMinutes()
@@ -588,6 +592,14 @@ class HealthConnectManager(private val context: Context) {
         const val INCREMENTAL_OVERLAP_HOURS = 24L
         const val FOREGROUND_AUTO_SYNC_THROTTLE_MS = 5L * 60L * 1000L
         private const val MAX_PAGINATION_PAGES = 40
+
+        /**
+         * Returns true when a Health Connect record originated from this app itself so it is not re-imported as duplicate.
+         */
+        fun isOwnAppOrigin(originPackageName: String?, appPackageName: String): Boolean {
+            return !originPackageName.isNullOrBlank() &&
+                originPackageName.equals(appPackageName, ignoreCase = true)
+        }
 
         /**
          * Determines whether foreground ON_RESUME auto-sync should execute based on the 5-minute throttle.

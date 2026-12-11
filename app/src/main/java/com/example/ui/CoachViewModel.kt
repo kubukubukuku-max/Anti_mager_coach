@@ -51,6 +51,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import java.util.UUID
 
 enum class CloudSyncStatus {
@@ -379,11 +380,10 @@ class CoachViewModel(
             observeCloudThemePreference()
         }
         hydrateCachedPlanAndObserveAutoFetch()
-        refreshHealthRecoverySummary()
     }
 
-    private fun refreshHealthRecoverySummary() {
-        viewModelScope.launch {
+    private suspend fun refreshHealthRecoverySummarySuspend() {
+        runCatching {
             if (healthConnectManager.checkAvailability() == HealthConnectAvailability.AVAILABLE) {
                 val summary = healthConnectManager.readRecoverySummary()
                 if (summary.hasAnyMetric) {
@@ -393,10 +393,19 @@ class CoachViewModel(
         }
     }
 
+    private fun refreshHealthRecoverySummary() {
+        viewModelScope.launch {
+            refreshHealthRecoverySummarySuspend()
+        }
+    }
+
     private fun hydrateCachedPlanAndObserveAutoFetch() {
         viewModelScope.launch {
             cachedUnifiedPlan.value = localRepository.getCachedDailyCoachPlan()
             diskCacheHydrated = true
+            withTimeoutOrNull(1_500L) {
+                refreshHealthRecoverySummarySuspend()
+            }
 
             combine(
                 cloudSessionsState,
@@ -1038,7 +1047,13 @@ class CoachViewModel(
     private suspend fun maybeWriteBackSessionToHealthConnect(session: WorkoutSession) {
         val enabled = localRepository.healthConnectWriteBackEnabledFlow.first()
         if (!enabled) return
-        healthConnectManager.writeExerciseSession(session)
+        val insertedHcId = healthConnectManager.writeExerciseSession(session)
+        if (!insertedHcId.isNullOrBlank() && session.externalId.isNullOrBlank()) {
+            val linked = session.copy(externalId = insertedHcId)
+            if (firebaseRepository == null || currentUserId.isNullOrBlank()) {
+                runCatching { localRepository.updateSession(linked) }
+            }
+        }
     }
 
     private suspend fun offerOptionalHealthPermissionsOnceSafely(
@@ -1499,8 +1514,9 @@ class CoachViewModel(
      * Menghasilkan JSON backup lengkap (riwayat latihan, ringkasan profil/streak, dan preferensi)
      * tanpa menyertakan API Key AI demi keamanan.
      */
-    fun buildFullBackupJson(): String {
+    suspend fun buildFullBackupJson(): String {
         val state = uiState.value
+        val allEvaluations = localRepository.getAllEvaluationsOnce()
         val snapshot = AppBackupCodec.createSnapshot(
             sessions = state.allSessions,
             themeMode = state.themeMode,
@@ -1510,7 +1526,7 @@ class CoachViewModel(
             displayName = userDisplayName,
             appVersion = BuildConfig.VERSION_NAME,
             athleteProfile = state.athleteProfile,
-            workoutEvaluations = state.recentEvaluations
+            workoutEvaluations = allEvaluations
         )
         return AppBackupCodec.encodeToJson(snapshot)
     }
@@ -1598,7 +1614,7 @@ class CoachViewModel(
                 if (snapshot.hasAthleteProfileSection) {
                     localRepository.saveAthleteProfile(snapshot.athleteProfile)
                 }
-                if (snapshot.workoutEvaluations.isNotEmpty()) {
+                if (snapshot.hasEvaluationsSection || snapshot.workoutEvaluations.isNotEmpty()) {
                     localRepository.replaceAllEvaluations(snapshot.workoutEvaluations)
                 }
 

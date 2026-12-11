@@ -289,4 +289,41 @@ class AppBackupCodecTest {
         assertEquals(BackupImportMode.MERGE.name, "MERGE")
         assertEquals(BackupImportMode.REPLACE.name, "REPLACE")
     }
+
+    @Test
+    fun backupRoundTripPreservesCaloriesKcalAndDeclaresEvaluationsSectionWhenEmpty() {
+        val sessionWithCalories = WorkoutSession(
+            id = "hc-cal-1",
+            externalId = "hc-rec-99",
+            sportType = SportType.RUNNING,
+            source = SessionSource.HEALTH,
+            startedAtIso = "2026-12-03T06:00:00Z",
+            durationMin = 35,
+            distanceKm = 5.2,
+            avgHr = 152,
+            caloriesKcal = 385,
+            rpe = 6
+        )
+        val snapshot = AppBackupCodec.createSnapshot(
+            sessions = listOf(sessionWithCalories),
+            themeMode = AppThemeMode.WARM_CREAM,
+            reminderSettings = ReminderSettings(),
+            selectedAiProvider = AiProvider.GROQ,
+            todayStatus = TodayStatus.FRESH,
+            workoutEvaluations = emptyList()
+        )
+        val json = AppBackupCodec.encodeToJson(snapshot)
+        assertTrue(json.contains("\"caloriesKcal\""))
+        assertTrue(json.contains("\"workoutEvaluations\""))
+
+        val restored = AppBackupCodec.decodeFromJson(json).getOrThrow()
+        assertEquals(385, restored.workoutSessions.first().caloriesKcal)
+        assertTrue(restored.hasEvaluationsSection)
+        assertTrue(restored.workoutEvaluations.isEmpty())
+
+        // Out-of-range calories must be sanitized to null
+        val badCalJson = json.replace("385", "-50")
+        val badRestored = AppBackupCodec.decodeFromJson(badCalJson).getOrThrow()
+        assertEquals(null, badRestored.workoutSessions.first().caloriesKcal)
+    }
 }

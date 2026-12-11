@@ -54,12 +54,22 @@ object CoachingEngine {
         val daysSinceLastWorkout = DateTimeHelper.calendarDaysBetween(newestMillis, nowMillis)
             .coerceAtLeast(0)
 
-        // Smart streak: consecutive active days bridging over scheduled routine off-days
+        // Strict consecutive active days (without bridging off-days) for fatigue/overtraining detection
         val activeDateKeys = sortedActive.map { DateTimeHelper.toLocalDateKey(it.second) }.toSet()
         val todayDate = DateTimeHelper.toLocalDate(nowMillis)
         val todayKey = todayDate.toString()
 
         var consecutiveActiveDays = 0
+        var strictCursor = if (activeDateKeys.contains(todayKey)) todayDate else todayDate.minusDays(1)
+        var strictSteps = 0
+        while (strictSteps < 365 && activeDateKeys.contains(strictCursor.toString())) {
+            consecutiveActiveDays++
+            strictCursor = strictCursor.minusDays(1)
+            strictSteps++
+        }
+
+        // Smart streak: consecutive active days bridging over scheduled routine off-days
+        var smartStreakDays = 0
         var cursor = todayDate
         if (!activeDateKeys.contains(todayKey)) {
             cursor = todayDate.minusDays(1)
@@ -79,7 +89,7 @@ object CoachingEngine {
             while (totalSteps < 365) {
                 val key = cursor.toString()
                 if (activeDateKeys.contains(key)) {
-                    consecutiveActiveDays++
+                    smartStreakDays++
                     bridgedOffDaysInRow = 0
                     cursor = cursor.minusDays(1)
                     totalSteps++
@@ -129,6 +139,7 @@ object CoachingEngine {
         return WorkoutInsights(
             daysSinceLastWorkout = daysSinceLastWorkout,
             consecutiveActiveDays = consecutiveActiveDays,
+            smartStreakDays = smartStreakDays,
             lastSession = lastSessionIn48h,
             isLowerBodyFatigued = lowerBodyFatigueSource != null,
             lowerBodyFatigueSource = lowerBodyFatigueSource,
@@ -700,7 +711,7 @@ object CoachingEngine {
 
         val weekIndicators = buildIndicators(DateTimeHelper.currentWeekMonToSun(nowMillis))
         val rollingIndicators = buildIndicators(DateTimeHelper.rollingLast7Days(nowMillis))
-        val smartStreak = analyzeInsights(sessions, nowMillis, athleteProfile).consecutiveActiveDays
+        val smartStreak = analyzeInsights(sessions, nowMillis, athleteProfile).smartStreakDays
 
         return WeeklyRhythmSummary(
             activeDaysCount = last7DayActiveDateKeys.size,

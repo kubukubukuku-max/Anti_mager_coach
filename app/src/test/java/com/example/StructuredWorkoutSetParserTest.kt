@@ -27,4 +27,14 @@ class StructuredWorkoutSetParserTest {
         assertEquals("01:30", WorkoutSetTimerParser.formatRestSeconds(90))
         assertEquals("00:45", WorkoutSetTimerParser.formatRestSeconds(45))
     }
+
+    @Test
+    fun computeRemainingSecondsUsesWallClockCeilingAndNeverGoesNegative() {
+        assertEquals(60, WorkoutSetTimerParser.computeRemainingSeconds(endEpochMs = 60_000L, nowEpochMs = 0L))
+        assertEquals(2, WorkoutSetTimerParser.computeRemainingSeconds(endEpochMs = 1_001L, nowEpochMs = 0L))
+        assertEquals(1, WorkoutSetTimerParser.computeRemainingSeconds(endEpochMs = 1_000L, nowEpochMs = 0L))
+        assertEquals(1, WorkoutSetTimerParser.computeRemainingSeconds(endEpochMs = 1L, nowEpochMs = 0L))
+        assertEquals(0, WorkoutSetTimerParser.computeRemainingSeconds(endEpochMs = 1_000L, nowEpochMs = 1_000L))
+        assertEquals(0, WorkoutSetTimerParser.computeRemainingSeconds(endEpochMs = 500L, nowEpochMs = 1_000L))
+    }
 }

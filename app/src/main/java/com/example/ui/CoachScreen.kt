@@ -19,6 +19,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
@@ -26,18 +27,17 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.outlined.Tune
+import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.AddCircleOutline
 import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.Sync
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Snackbar
@@ -54,6 +54,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -70,6 +71,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.AppUpdateManager
 import com.example.NotificationHelper
 import com.example.R
+import com.example.UpdateChecker
 import com.example.data.ExerciseGuide
 import com.example.data.ExerciseGuides
 import com.example.domain.DateTimeHelper
@@ -79,16 +81,29 @@ import com.example.model.ModeWorkoutProgram
 import com.example.model.TodayStatus
 import com.example.model.WorkoutSession
 import com.example.ui.components.ActiveWorkoutScreen
+import com.example.ui.components.AthleteProfileSettingsCard
+import com.example.ui.components.CloudAccountSyncCard
+import com.example.ui.components.CoachBottomNavigationBar
+import com.example.ui.components.CoachDashboardTab
+import com.example.ui.components.DailyReminderCard
+import com.example.ui.components.DashboardScreenHeader
 import com.example.ui.components.EmptyHistoryCard
 import com.example.ui.components.ExerciseGuideDialog
 import com.example.ui.components.ExpandableWeeklyPlanCard
+import com.example.ui.components.GeminiAiSettingsCard
+import com.example.ui.components.HealthConnectSyncCard
 import com.example.ui.components.HistorySessionCard
 import com.example.ui.components.InAppUpdateDialogHost
+import com.example.ui.components.LocalModeSyncInfoCard
 import com.example.ui.components.LogWorkoutSheet
 import com.example.ui.components.PostWorkoutRpeDialog
 import com.example.ui.components.ReadinessStatusBanner
-import com.example.ui.components.SettingsSyncBottomSheet
+import com.example.ui.components.RecentEvaluationsCard
+import com.example.ui.components.SettingsCategory
+import com.example.ui.components.SettingsCategorySegmentedBar
+import com.example.ui.components.SettingsDataAndAppSection
 import com.example.ui.components.StructuredWorkoutProgramCard
+import com.example.ui.components.ThemeSelectorCard
 import com.example.ui.components.WeeklyAiReviewDialog
 import com.example.ui.components.WeeklyRhythmCard
 import com.example.ui.components.toIcon
@@ -188,12 +203,24 @@ fun CoachScreen(
         }
     }
 
+    var selectedTab by rememberSaveable { mutableStateOf(CoachDashboardTab.COACH) }
+    var selectedSettingsCategory by rememberSaveable { mutableStateOf(SettingsCategory.AI_THEME) }
+    var showAllHistorySessions by rememberSaveable { mutableStateOf(false) }
+
     var showManualLogSheet by remember { mutableStateOf(false) }
     var editingSession by remember { mutableStateOf<WorkoutSession?>(null) }
-    var showSettingsSheet by remember { mutableStateOf(false) }
     var pendingDeleteSession by remember { mutableStateOf<WorkoutSession?>(null) }
     var activeSuggestionGuide by remember { mutableStateOf<ExerciseGuide?>(null) }
     var pendingRpeEvaluationProgram by remember { mutableStateOf<ModeWorkoutProgram?>(null) }
+    var showSignOutConfirmDialog by remember { mutableStateOf(false) }
+
+    val themeController = AntiMagerTheme.controller
+    val installedVersionName = remember(context) {
+        UpdateChecker.getInstalledVersionName(context)
+    }
+    val hcAvailability = remember(selectedTab, selectedSettingsCategory) {
+        viewModel.checkHealthConnectAvailability()
+    }
 
     val todayDayName = remember {
         when (Calendar.getInstance().get(Calendar.DAY_OF_WEEK)) {
@@ -231,235 +258,497 @@ fun CoachScreen(
             modifier = Modifier.fillMaxSize(),
             containerColor = MaterialTheme.colorScheme.background,
             contentWindowInsets = WindowInsets.safeDrawing,
-        snackbarHost = {
-            SnackbarHost(hostState = snackbarHostState) { data ->
-                Snackbar(
-                    snackbarData = data,
-                    containerColor = MaterialTheme.colorScheme.onBackground,
-                    contentColor = MaterialTheme.colorScheme.background,
-                    shape = RoundedCornerShape(14.dp),
-                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
+            bottomBar = {
+                CoachBottomNavigationBar(
+                    selectedTab = selectedTab,
+                    onSelectTab = { selectedTab = it }
                 )
+            },
+            snackbarHost = {
+                SnackbarHost(hostState = snackbarHostState) { data ->
+                    Snackbar(
+                        snackbarData = data,
+                        containerColor = MaterialTheme.colorScheme.onBackground,
+                        contentColor = MaterialTheme.colorScheme.background,
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
+                    )
+                }
             }
-        }
-    ) { innerPadding ->
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(innerPadding),
-            contentAlignment = Alignment.TopCenter
-        ) {
-            LazyColumn(
+        ) { innerPadding ->
+            Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .widthIn(max = 640.dp)
-                    .testTag("coach_lazy_column"),
-                contentPadding = PaddingValues(
-                    start = 20.dp,
-                    end = 20.dp,
-                    top = 16.dp,
-                    bottom = 32.dp
-                ),
-                verticalArrangement = Arrangement.spacedBy(18.dp)
+                    .padding(innerPadding)
+                    .imePadding(),
+                contentAlignment = Alignment.TopCenter
             ) {
-                // 1. Header: Auto greeting, "Anti-Mager Coach", brief subtitle, and 1 Settings/Sync icon button at top-right
-                item(key = "header") {
-                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        CoachHeader(
-                            greetingPeriod = uiState.greetingPeriod,
-                            onSettingsClick = { showSettingsSheet = true }
-                        )
-                        if (uiState.lastHealthAutoSyncMillis != null || uiState.isSyncingHealthConnect) {
-                            val syncStatusText = if (uiState.isSyncingHealthConnect) {
-                                stringResource(R.string.health_auto_sync_in_progress)
-                            } else {
-                                val formatted = DateTimeHelper.formatLastSyncTimestamp(
-                                    uiState.lastHealthAutoSyncMillis!!
-                                )
-                                stringResource(R.string.health_last_auto_sync_format, formatted)
+                LazyColumn(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .widthIn(max = 640.dp)
+                        .testTag("coach_lazy_column"),
+                    contentPadding = PaddingValues(
+                        start = 20.dp,
+                        end = 20.dp,
+                        top = 16.dp,
+                        bottom = 28.dp
+                    ),
+                    verticalArrangement = Arrangement.spacedBy(18.dp)
+                ) {
+                    when (selectedTab) {
+                        CoachDashboardTab.COACH -> {
+                            // 1. Header: Greeting + Health Connect sync pill
+                            item(key = "coach_header") {
+                                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                    CoachHeader(greetingPeriod = uiState.greetingPeriod)
+                                    if (uiState.lastHealthAutoSyncMillis != null || uiState.isSyncingHealthConnect) {
+                                        val syncStatusText = if (uiState.isSyncingHealthConnect) {
+                                            stringResource(R.string.health_auto_sync_in_progress)
+                                        } else {
+                                            val formatted = DateTimeHelper.formatLastSyncTimestamp(
+                                                uiState.lastHealthAutoSyncMillis!!
+                                            )
+                                            stringResource(R.string.health_last_auto_sync_format, formatted)
+                                        }
+                                        Box(
+                                            modifier = Modifier
+                                                .heightIn(min = 48.dp)
+                                                .clip(RoundedCornerShape(999.dp))
+                                                .clickable {
+                                                    selectedSettingsCategory = SettingsCategory.SYNC
+                                                    selectedTab = CoachDashboardTab.SETTINGS
+                                                }
+                                                .testTag("home_health_auto_sync_status"),
+                                            contentAlignment = Alignment.CenterStart
+                                        ) {
+                                            Surface(
+                                                shape = RoundedCornerShape(999.dp),
+                                                color = extendedColors.healthContainer,
+                                                border = BorderStroke(1.dp, extendedColors.cardBorder)
+                                            ) {
+                                                Row(
+                                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                                ) {
+                                                    if (uiState.isSyncingHealthConnect) {
+                                                        CircularProgressIndicator(
+                                                            modifier = Modifier.size(12.dp),
+                                                            strokeWidth = 1.8.dp,
+                                                            color = extendedColors.healthTint
+                                                        )
+                                                    } else {
+                                                        Icon(
+                                                            imageVector = Icons.Rounded.Sync,
+                                                            contentDescription = null,
+                                                            tint = extendedColors.healthTint,
+                                                            modifier = Modifier.size(14.dp)
+                                                        )
+                                                    }
+                                                    Text(
+                                                        text = syncStatusText,
+                                                        style = MaterialTheme.typography.labelSmall,
+                                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                        maxLines = 1,
+                                                        overflow = TextOverflow.Ellipsis
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
                             }
-                            Surface(
-                                shape = RoundedCornerShape(999.dp),
-                                color = extendedColors.healthContainer,
-                                border = BorderStroke(1.dp, extendedColors.cardBorder),
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(999.dp))
-                                    .clickable { showSettingsSheet = true }
-                                    .testTag("home_health_auto_sync_status")
-                            ) {
-                                Row(
-                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                                ) {
-                                    if (uiState.isSyncingHealthConnect) {
-                                        CircularProgressIndicator(
-                                            modifier = Modifier.size(12.dp),
-                                            strokeWidth = 1.8.dp,
-                                            color = extendedColors.healthTint
-                                        )
+
+                            // Cloud Sync error banner only when Firestore reports an error
+                            if (uiState.cloudSyncStatus == CloudSyncStatus.ERROR && !uiState.cloudErrorMessage.isNullOrBlank()) {
+                                item(key = "cloud_error_banner") {
+                                    Surface(
+                                        shape = RoundedCornerShape(14.dp),
+                                        color = extendedColors.lightContainer,
+                                        border = BorderStroke(1.dp, extendedColors.lightBorder),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .testTag("cloud_error_banner")
+                                    ) {
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(horizontal = 14.dp, vertical = 10.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.SpaceBetween
+                                        ) {
+                                            Text(
+                                                text = uiState.cloudErrorMessage ?: "",
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = extendedColors.lightAccent,
+                                                modifier = Modifier.weight(1f)
+                                            )
+                                            TextButton(
+                                                onClick = { viewModel.syncCloudNow() },
+                                                modifier = Modifier.heightIn(min = 48.dp)
+                                            ) {
+                                                Text(
+                                                    text = "Coba Lagi",
+                                                    color = extendedColors.lightAccent
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            // 2. Readiness Status Banner
+                            item(key = "readiness_status_banner") {
+                                ReadinessStatusBanner(
+                                    plan = uiState.dailyCoachPlan,
+                                    hasAiApiKey = uiState.hasAiApiKey,
+                                    isLoadingAi = uiState.isLoadingAiSuggestions,
+                                    onRefreshAi = { viewModel.refreshAiSuggestions(explicitTrigger = true) }
+                                )
+                            }
+
+                            // 3. Today Status Chips (Senggang & Fit, Agak Capek, Waktu Mepet)
+                            item(key = "today_status_chips") {
+                                TodayStatusSection(
+                                    selectedStatus = uiState.todayStatus,
+                                    onSelectStatus = viewModel::selectTodayStatus
+                                )
+                            }
+
+                            // 4. Structured Workout Program + 7-Day Expandable Weekly Plan
+                            item(key = "structured_program_card") {
+                                val activeProgram = uiState.dailyCoachPlan.programFor(uiState.todayStatus)
+                                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                                    StructuredWorkoutProgramCard(
+                                        program = activeProgram,
+                                        readinessStatus = uiState.dailyCoachPlan.readinessStatus,
+                                        todayStatus = uiState.todayStatus,
+                                        onStartWorkoutClick = {
+                                            viewModel.startWorkoutFromProgram(
+                                                program = activeProgram,
+                                                modeUsed = uiState.todayStatus
+                                            )
+                                        },
+                                        onFinishAndEvaluateClick = {
+                                            pendingRpeEvaluationProgram = activeProgram
+                                        },
+                                        onExerciseGuideClick = { name ->
+                                            activeSuggestionGuide = ExerciseGuides.findByName(name)
+                                        }
+                                    )
+
+                                    ExpandableWeeklyPlanCard(
+                                        weeklyPlan = uiState.dailyCoachPlan.rencanaMingguan,
+                                        todayDayName = todayDayName
+                                    )
+                                }
+                            }
+
+                            // 5. Manual Log quick entry card
+                            item(key = "manual_log_card") {
+                                ManualLogEntryCard(
+                                    onClick = { showManualLogSheet = true }
+                                )
+                            }
+                        }
+
+                        CoachDashboardTab.PROGRESS -> {
+                            item(key = "progress_header") {
+                                DashboardScreenHeader(
+                                    title = "Progres & Riwayat",
+                                    subtitle = if (uiState.allSessions.isEmpty()) {
+                                        "Catat latihan pertamamu dan pantau ritme mingguan"
                                     } else {
-                                        Icon(
-                                            imageVector = Icons.Rounded.Sync,
-                                            contentDescription = null,
-                                            tint = extendedColors.healthTint,
-                                            modifier = Modifier.size(14.dp)
+                                        "${uiState.allSessions.size} sesi tersimpan • Streak cerdas ${uiState.weeklyRhythm.smartStreakDays} hari"
+                                    },
+                                    trailingContent = {
+                                        FilledTonalButton(
+                                            onClick = { showManualLogSheet = true },
+                                            shape = RoundedCornerShape(12.dp),
+                                            modifier = Modifier
+                                                .heightIn(min = 48.dp)
+                                                .testTag("progress_quick_log_button")
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Rounded.Add,
+                                                contentDescription = null,
+                                                modifier = Modifier.size(18.dp)
+                                            )
+                                            Spacer(modifier = Modifier.width(4.dp))
+                                            Text("Catat")
+                                        }
+                                    }
+                                )
+                            }
+
+                            item(key = "weekly_rhythm") {
+                                WeeklyRhythmCard(
+                                    summary = uiState.weeklyRhythm,
+                                    cloudSyncStatus = uiState.cloudSyncStatus,
+                                    onWeeklyAiReviewClick = { viewModel.requestWeeklyAiReview() }
+                                )
+                            }
+
+                            if (uiState.recentEvaluations.isNotEmpty()) {
+                                item(key = "recent_evaluations") {
+                                    RecentEvaluationsCard(evaluations = uiState.recentEvaluations)
+                                }
+                            }
+
+                            item(key = "history_header") {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(top = 4.dp),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.Bottom
+                                ) {
+                                    Text(
+                                        text = stringResource(R.string.section_recent_history),
+                                        style = MaterialTheme.typography.headlineSmall,
+                                        color = MaterialTheme.colorScheme.onBackground
+                                    )
+                                    if (uiState.allSessions.isNotEmpty()) {
+                                        Text(
+                                            text = if (showAllHistorySessions || uiState.allSessions.size <= 10) {
+                                                "${uiState.allSessions.size} sesi"
+                                            } else {
+                                                "10 dari ${uiState.allSessions.size} sesi"
+                                            },
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
                                         )
                                     }
-                                    Text(
-                                        text = syncStatusText,
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
+                                }
+                            }
+
+                            if (uiState.allSessions.isEmpty()) {
+                                item(key = "empty_history") {
+                                    EmptyHistoryCard()
+                                }
+                            } else {
+                                val displayedSessions = if (showAllHistorySessions) {
+                                    uiState.allSessions
+                                } else {
+                                    uiState.allSessions.take(10)
+                                }
+                                items(
+                                    items = displayedSessions,
+                                    key = { it.id }
+                                ) { session ->
+                                    HistorySessionCard(
+                                        session = session,
+                                        onEditRequest = { editingSession = session },
+                                        onDeleteRequest = { pendingDeleteSession = session }
                                     )
+                                }
+                                if (uiState.allSessions.size > 10) {
+                                    item(key = "toggle_all_history") {
+                                        TextButton(
+                                            onClick = { showAllHistorySessions = !showAllHistorySessions },
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .heightIn(min = 48.dp)
+                                        ) {
+                                            Text(
+                                                text = if (showAllHistorySessions) {
+                                                    "Tampilkan 10 Sesi Terakhir"
+                                                } else {
+                                                    "Lihat Semua (${uiState.allSessions.size} sesi)"
+                                                },
+                                                color = extendedColors.idealAccent
+                                            )
+                                        }
+                                    }
                                 }
                             }
                         }
-                    }
-                }
 
-                // Subtle Cloud Sync error banner only when Firestore reports an error
-                if (uiState.cloudSyncStatus == CloudSyncStatus.ERROR && !uiState.cloudErrorMessage.isNullOrBlank()) {
-                    item(key = "cloud_error_banner") {
-                        Surface(
-                            shape = RoundedCornerShape(14.dp),
-                            color = extendedColors.lightContainer,
-                            border = BorderStroke(1.dp, extendedColors.lightBorder),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .testTag("cloud_error_banner")
-                        ) {
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(horizontal = 14.dp, vertical = 10.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.SpaceBetween
-                            ) {
-                                Text(
-                                    text = uiState.cloudErrorMessage ?: "",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = extendedColors.lightAccent,
-                                    modifier = Modifier.weight(1f)
+                        CoachDashboardTab.PROFILE -> {
+                            item(key = "profile_header") {
+                                DashboardScreenHeader(
+                                    title = "Profil & Jadwal",
+                                    subtitle = "Atur target latihan, alat, hari rutin libur/puasa, agenda sementara, dan jam pengingat harian."
                                 )
-                                TextButton(onClick = { viewModel.syncCloudNow() }) {
-                                    Text(
-                                        text = "Coba Lagi",
-                                        color = extendedColors.lightAccent
-                                    )
+                            }
+
+                            item(key = "athlete_profile_card") {
+                                AthleteProfileSettingsCard(
+                                    savedProfile = uiState.athleteProfile,
+                                    onSaveProfile = { profile -> viewModel.saveAthleteProfile(profile) }
+                                )
+                            }
+
+                            item(key = "daily_reminder_card") {
+                                DailyReminderCard(
+                                    reminderSettings = uiState.reminderSettings,
+                                    onToggleEnabled = { enabled ->
+                                        if (!enabled) {
+                                            viewModel.setDailyReminderEnabled(false)
+                                        } else if (NotificationHelper.hasNotificationPermission(context)) {
+                                            viewModel.setDailyReminderEnabled(true)
+                                        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                                            pendingNotificationAction = "enable_reminder"
+                                            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                                        } else {
+                                            viewModel.setDailyReminderEnabled(true)
+                                        }
+                                    },
+                                    onChangeTime = { hour, minute ->
+                                        viewModel.setDailyReminderTime(hour, minute)
+                                    },
+                                    onTestNotification5Seconds = {
+                                        if (NotificationHelper.hasNotificationPermission(context)) {
+                                            viewModel.triggerTestNotification()
+                                        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                                            pendingNotificationAction = "test_notification"
+                                            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                                        } else {
+                                            viewModel.triggerTestNotification()
+                                        }
+                                    }
+                                )
+                            }
+                        }
+
+                        CoachDashboardTab.SETTINGS -> {
+                            item(key = "settings_header") {
+                                DashboardScreenHeader(
+                                    title = "Pengaturan",
+                                    subtitle = "Kelola mesin AI, tema visual, sinkronisasi perangkat, backup JSON, dan pembaruan aplikasi.",
+                                    trailingContent = {
+                                        Surface(
+                                            shape = RoundedCornerShape(999.dp),
+                                            color = extendedColors.warmSandSurface,
+                                            border = BorderStroke(1.dp, extendedColors.cardBorder)
+                                        ) {
+                                            Text(
+                                                text = "v$installedVersionName",
+                                                style = MaterialTheme.typography.labelMedium,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                                            )
+                                        }
+                                    }
+                                )
+                            }
+
+                            item(key = "settings_category_bar") {
+                                SettingsCategorySegmentedBar(
+                                    selectedCategory = selectedSettingsCategory,
+                                    onSelectCategory = { selectedSettingsCategory = it }
+                                )
+                            }
+
+                            when (selectedSettingsCategory) {
+                                SettingsCategory.AI_THEME -> {
+                                    item(key = "ai_settings_card") {
+                                        GeminiAiSettingsCard(
+                                            selectedProvider = uiState.aiProvider,
+                                            savedApiKey = uiState.activeAiApiKey,
+                                            savedGroqModel = uiState.groqModelName,
+                                            onSelectProvider = { provider -> viewModel.selectAiProvider(provider) },
+                                            onSaveApiKey = { provider, key, groqModel ->
+                                                viewModel.saveAiApiKey(provider, key, groqModel)
+                                            },
+                                            onSaveGroqModel = { model -> viewModel.saveGroqModel(model) }
+                                        )
+                                    }
+
+                                    item(key = "theme_selector_card") {
+                                        ThemeSelectorCard(
+                                            currentMode = themeController.themeMode,
+                                            onSelectMode = { mode -> themeController.setThemeMode(mode) }
+                                        )
+                                    }
+                                }
+
+                                SettingsCategory.SYNC -> {
+                                    item(key = "health_connect_sync_card") {
+                                        HealthConnectSyncCard(
+                                            availability = hcAvailability,
+                                            isSyncing = uiState.isSyncingHealthConnect,
+                                            statusMessage = uiState.healthConnectStatusMessage,
+                                            lastAutoSyncMillis = uiState.lastHealthAutoSyncMillis,
+                                            writeBackEnabled = uiState.healthConnectWriteBackEnabled,
+                                            onToggleWriteBack = { enabled ->
+                                                viewModel.setHealthConnectWriteBackEnabled(enabled) { writePerms ->
+                                                    try {
+                                                        writeBackHealthConnectPermissionLauncher.launch(writePerms)
+                                                    } catch (_: Throwable) {
+                                                        // Ignore if Health Connect permission screen cannot be opened
+                                                    }
+                                                }
+                                            },
+                                            onSyncClick = {
+                                                viewModel.triggerHealthConnectSync(
+                                                    onPermissionsNeeded = { requiredPermissions ->
+                                                        healthConnectPermissionLauncher.launch(requiredPermissions)
+                                                    },
+                                                    onOptionalPermissionsOffer = safeLaunchOptionalPermissions
+                                                )
+                                            },
+                                            onInstallClick = {
+                                                try {
+                                                    context.startActivity(
+                                                        viewModel.healthConnectManager.createInstallOrUpdateIntent()
+                                                    )
+                                                } catch (_: ActivityNotFoundException) {
+                                                    coroutineScope.launch {
+                                                        snackbarHostState.showSnackbar(
+                                                            "Buka Play Store untuk menginstal Health Connect.",
+                                                            duration = SnackbarDuration.Short
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                        )
+                                    }
+
+                                    item(key = "cloud_or_local_sync_card") {
+                                        if (uiState.isCloudSyncEnabled) {
+                                            CloudAccountSyncCard(
+                                                userDisplayName = uiState.userDisplayName,
+                                                userEmail = uiState.userEmail,
+                                                totalSessionsCount = uiState.allSessions.size,
+                                                cloudSyncStatus = uiState.cloudSyncStatus,
+                                                onSyncCloudNow = { viewModel.syncCloudNow() },
+                                                onSignOutRequest = { showSignOutConfirmDialog = true }
+                                            )
+                                        } else {
+                                            LocalModeSyncInfoCard(totalSessionsCount = uiState.allSessions.size)
+                                        }
+                                    }
+                                }
+
+                                SettingsCategory.DATA_APP -> {
+                                    item(key = "data_and_app_section") {
+                                        SettingsDataAndAppSection(
+                                            totalSessionsCount = uiState.allSessions.size,
+                                            isCloudSyncEnabled = uiState.isCloudSyncEnabled,
+                                            onBuildBackupJson = { viewModel.buildFullBackupJson() },
+                                            onParseBackupJson = { raw -> viewModel.parseBackupJson(raw) },
+                                            onRestoreFromBackup = { snapshot, mode, callback ->
+                                                viewModel.restoreFromBackup(snapshot, mode, callback)
+                                            },
+                                            onExportJson = { onReady -> viewModel.exportSessionsJson(onReady) },
+                                            onImportJson = { raw, callback -> viewModel.importSessionsJson(raw, callback) },
+                                            onClearAll = { viewModel.clearAllSessions() },
+                                            onShowMessage = { msg ->
+                                                coroutineScope.launch {
+                                                    snackbarHostState.showSnackbar(msg, duration = SnackbarDuration.Short)
+                                                }
+                                            }
+                                        )
+                                    }
                                 }
                             }
                         }
-                    }
-                }
-
-                // 2. Badge Status Kesiapan Hari Ini (Single unified decision across all 3 modes)
-                item(key = "readiness_status_banner") {
-                    ReadinessStatusBanner(
-                        plan = uiState.dailyCoachPlan,
-                        hasAiApiKey = uiState.hasAiApiKey,
-                        isLoadingAi = uiState.isLoadingAiSuggestions,
-                        onRefreshAi = { viewModel.refreshAiSuggestions(explicitTrigger = true) }
-                    )
-                }
-
-                // 3. Today Status Chips (Senggang & Fit, Agak Capek, Waktu Mepet — instant cached switch)
-                item(key = "today_status_chips") {
-                    TodayStatusSection(
-                        selectedStatus = uiState.todayStatus,
-                        onSelectStatus = viewModel::selectTodayStatus
-                    )
-                }
-
-                // 3. Weekly Rhythm Card & 7-Day Workout Consistency Chart (Firestore-backed)
-                item(key = "weekly_rhythm") {
-                    WeeklyRhythmCard(
-                        summary = uiState.weeklyRhythm,
-                        cloudSyncStatus = uiState.cloudSyncStatus,
-                        onWeeklyAiReviewClick = { viewModel.requestWeeklyAiReview() }
-                    )
-                }
-
-                // 4. Single centered "Catat Latihan Manual" card button right below weekly rhythm
-                item(key = "manual_log_card") {
-                    ManualLogEntryCard(
-                        onClick = { showManualLogSheet = true }
-                    )
-                }
-
-                // 5. Structured Workout Program for Active Mode + 7-Day Expandable Weekly Plan
-                item(key = "structured_program_card") {
-                    val activeProgram = uiState.dailyCoachPlan.programFor(uiState.todayStatus)
-                    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                        StructuredWorkoutProgramCard(
-                            program = activeProgram,
-                            readinessStatus = uiState.dailyCoachPlan.readinessStatus,
-                            todayStatus = uiState.todayStatus,
-                            onStartWorkoutClick = {
-                                viewModel.startWorkoutFromProgram(
-                                    program = activeProgram,
-                                    modeUsed = uiState.todayStatus
-                                )
-                            },
-                            onFinishAndEvaluateClick = {
-                                pendingRpeEvaluationProgram = activeProgram
-                            },
-                            onExerciseGuideClick = { name ->
-                                activeSuggestionGuide = ExerciseGuides.findByName(name)
-                            }
-                        )
-
-                        ExpandableWeeklyPlanCard(
-                            weeklyPlan = uiState.dailyCoachPlan.rencanaMingguan,
-                            todayDayName = todayDayName
-                        )
-                    }
-                }
-
-                // 6. Recent History (up to 5 items or warm empty state)
-                item(key = "history_header") {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(top = 4.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.Bottom
-                    ) {
-                        Text(
-                            text = stringResource(R.string.section_recent_history),
-                            style = MaterialTheme.typography.headlineSmall,
-                            color = MaterialTheme.colorScheme.onBackground
-                        )
-                        if (uiState.allSessions.isNotEmpty()) {
-                            Text(
-                                text = "${uiState.recentSessions.size} dari ${uiState.allSessions.size} sesi",
-                                style = MaterialTheme.typography.labelMedium,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                    }
-                }
-
-                if (uiState.recentSessions.isEmpty()) {
-                    item(key = "empty_history") {
-                        EmptyHistoryCard()
-                    }
-                } else {
-                    items(
-                        items = uiState.recentSessions,
-                        key = { it.id }
-                    ) { session ->
-                        HistorySessionCard(
-                            session = session,
-                            onEditRequest = { editingSession = session },
-                            onDeleteRequest = { pendingDeleteSession = session }
-                        )
                     }
                 }
             }
         }
-    }
 
     // Delete Confirmation Dialog
     pendingDeleteSession?.let { sessionToDelete ->
@@ -587,127 +876,54 @@ fun CoachScreen(
         )
     }
 
-    // Settings / Sync Modal Bottom Sheet
-    if (showSettingsSheet) {
-        val hcAvailability = remember(showSettingsSheet) {
-            viewModel.checkHealthConnectAvailability()
-        }
-        SettingsSyncBottomSheet(
-            totalSessionsCount = uiState.allSessions.size,
-            isCloudSyncEnabled = uiState.isCloudSyncEnabled,
-            userDisplayName = uiState.userDisplayName,
-            userEmail = uiState.userEmail,
-            cloudSyncStatus = uiState.cloudSyncStatus,
-            onSyncCloudNow = { viewModel.syncCloudNow() },
-            onSignOut = {
-                showSettingsSheet = false
-                onSignOut()
-            },
-            aiProvider = uiState.aiProvider,
-            aiApiKey = uiState.activeAiApiKey,
-            groqModelName = uiState.groqModelName,
-            athleteProfile = uiState.athleteProfile,
-            onSaveAthleteProfile = { profile -> viewModel.saveAthleteProfile(profile) },
-            onSelectAiProvider = { provider -> viewModel.selectAiProvider(provider) },
-            onSaveAiApiKey = { provider, key, groqModel ->
-                viewModel.saveAiApiKey(provider, key, groqModel)
-            },
-            onSaveGroqModel = { model -> viewModel.saveGroqModel(model) },
-            reminderSettings = uiState.reminderSettings,
-            onToggleDailyReminder = { enabled ->
-                if (!enabled) {
-                    viewModel.setDailyReminderEnabled(false)
-                } else if (NotificationHelper.hasNotificationPermission(context)) {
-                    viewModel.setDailyReminderEnabled(true)
-                } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                    pendingNotificationAction = "enable_reminder"
-                    notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
-                } else {
-                    viewModel.setDailyReminderEnabled(true)
-                }
-            },
-            onChangeReminderTime = { hour, minute ->
-                viewModel.setDailyReminderTime(hour, minute)
-            },
-            onTestNotification5Seconds = {
-                if (NotificationHelper.hasNotificationPermission(context)) {
-                    viewModel.triggerTestNotification()
-                } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                    pendingNotificationAction = "test_notification"
-                    notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
-                } else {
-                    viewModel.triggerTestNotification()
-                }
-            },
-            healthConnectAvailability = hcAvailability,
-            isSyncingHealthConnect = uiState.isSyncingHealthConnect,
-            healthConnectStatusMessage = uiState.healthConnectStatusMessage,
-            lastHealthAutoSyncMillis = uiState.lastHealthAutoSyncMillis,
-            healthConnectWriteBackEnabled = uiState.healthConnectWriteBackEnabled,
-            onToggleHealthConnectWriteBack = { enabled ->
-                viewModel.setHealthConnectWriteBackEnabled(enabled) { writePerms ->
-                    try {
-                        writeBackHealthConnectPermissionLauncher.launch(writePerms)
-                    } catch (_: Throwable) {
-                        // Ignore if Health Connect permission screen cannot be opened
-                    }
-                }
-            },
-            onSyncHealthConnect = {
-                viewModel.triggerHealthConnectSync(
-                    onPermissionsNeeded = { requiredPermissions ->
-                        healthConnectPermissionLauncher.launch(requiredPermissions)
+    // Sign-out Confirmation Dialog
+    if (showSignOutConfirmDialog) {
+        AlertDialog(
+            onDismissRequest = { showSignOutConfirmDialog = false },
+            containerColor = MaterialTheme.colorScheme.surface,
+            title = { Text(stringResource(R.string.sign_out_confirm_title)) },
+            text = { Text(stringResource(R.string.sign_out_confirm_body)) },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        showSignOutConfirmDialog = false
+                        onSignOut()
                     },
-                    onOptionalPermissionsOffer = safeLaunchOptionalPermissions
-                )
-            },
-            onInstallHealthConnect = {
-                try {
-                    context.startActivity(viewModel.healthConnectManager.createInstallOrUpdateIntent())
-                } catch (_: ActivityNotFoundException) {
-                    coroutineScope.launch {
-                        snackbarHostState.showSnackbar(
-                            "Buka Play Store untuk menginstal Health Connect.",
-                            duration = SnackbarDuration.Short
-                        )
-                    }
+                    colors = ButtonDefaults.textButtonColors(
+                        contentColor = extendedColors.dangerTint
+                    ),
+                    modifier = Modifier.testTag("confirm_sign_out_button")
+                ) {
+                    Text(stringResource(R.string.action_sign_out))
                 }
             },
-            onDismiss = { showSettingsSheet = false },
-            onBuildBackupJson = { viewModel.buildFullBackupJson() },
-            onParseBackupJson = { raw -> viewModel.parseBackupJson(raw) },
-            onRestoreFromBackup = { snapshot, mode, callback ->
-                viewModel.restoreFromBackup(snapshot, mode, callback)
-            },
-            onExportJson = { onReady -> viewModel.exportSessionsJson(onReady) },
-            onImportJson = { raw, callback -> viewModel.importSessionsJson(raw, callback) },
-            onClearAll = { viewModel.clearAllSessions() },
-            onShowMessage = { msg ->
-                coroutineScope.launch {
-                    snackbarHostState.showSnackbar(msg, duration = SnackbarDuration.Short)
+            dismissButton = {
+                TextButton(onClick = { showSignOutConfirmDialog = false }) {
+                    Text(stringResource(R.string.action_cancel))
                 }
             }
         )
     }
 
-    // Weekly AI Review Dialog (Gemini 7-day coaching summary)
+    // Weekly AI Review Dialog (7-day coaching summary)
     WeeklyAiReviewDialog(
         state = uiState.weeklyReviewState,
         onDismiss = { viewModel.dismissWeeklyAiReview() },
         onRetry = { viewModel.requestWeeklyAiReview() },
-        onOpenSettings = { showSettingsSheet = true }
+        onOpenSettings = {
+            selectedSettingsCategory = SettingsCategory.AI_THEME
+            selectedTab = CoachDashboardTab.SETTINGS
+        }
     )
 
-    // In-App Auto-Updater Dialog when Settings bottom sheet is closed
-    if (!showSettingsSheet) {
-        InAppUpdateDialogHost(
-            onShowMessage = { msg ->
-                coroutineScope.launch {
-                    snackbarHostState.showSnackbar(msg, duration = SnackbarDuration.Short)
-                }
+    // In-App Auto-Updater Dialog
+    InAppUpdateDialogHost(
+        onShowMessage = { msg ->
+            coroutineScope.launch {
+                snackbarHostState.showSnackbar(msg, duration = SnackbarDuration.Short)
             }
-        )
-    }
+        }
+    )
 
     // Full-Screen Live Workout Timer overlay
         uiState.activeWorkout?.let { activeSession ->
@@ -734,8 +950,7 @@ fun CoachScreen(
 
 @Composable
 private fun CoachHeader(
-    greetingPeriod: GreetingPeriod,
-    onSettingsClick: () -> Unit
+    greetingPeriod: GreetingPeriod
 ) {
     val extendedColors = AntiMagerTheme.extendedColors
     val greetingText = when (greetingPeriod) {
@@ -745,57 +960,28 @@ private fun CoachHeader(
         GreetingPeriod.NIGHT -> stringResource(R.string.greeting_night)
     }
 
-    Row(
+    Column(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(top = 4.dp),
-        horizontalArrangement = Arrangement.SpaceBetween,
-        verticalAlignment = Alignment.Top
+            .padding(top = 4.dp)
     ) {
-        Column(
-            modifier = Modifier
-                .weight(1f)
-                .padding(end = 12.dp)
-        ) {
-            Text(
-                text = greetingText,
-                style = MaterialTheme.typography.labelLarge,
-                color = extendedColors.idealAccent
-            )
-            Spacer(modifier = Modifier.height(2.dp))
-            Text(
-                text = stringResource(R.string.app_name),
-                style = MaterialTheme.typography.displaySmall,
-                color = MaterialTheme.colorScheme.onBackground
-            )
-            Spacer(modifier = Modifier.height(4.dp))
-            Text(
-                text = stringResource(R.string.app_subtitle),
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-        }
-
-        // Single Settings / Sync icon button in top-right corner
-        Surface(
-            shape = CircleShape,
-            color = MaterialTheme.colorScheme.surface,
-            border = BorderStroke(1.dp, extendedColors.cardBorder)
-        ) {
-            IconButton(
-                onClick = onSettingsClick,
-                modifier = Modifier
-                    .size(48.dp)
-                    .testTag("settings_sync_button")
-            ) {
-                Icon(
-                    imageVector = Icons.Outlined.Tune,
-                    contentDescription = stringResource(R.string.cd_settings_sync),
-                    tint = MaterialTheme.colorScheme.onSurface,
-                    modifier = Modifier.size(22.dp)
-                )
-            }
-        }
+        Text(
+            text = greetingText,
+            style = MaterialTheme.typography.labelLarge,
+            color = extendedColors.idealAccent
+        )
+        Spacer(modifier = Modifier.height(2.dp))
+        Text(
+            text = stringResource(R.string.app_name),
+            style = MaterialTheme.typography.displaySmall,
+            color = MaterialTheme.colorScheme.onBackground
+        )
+        Spacer(modifier = Modifier.height(4.dp))
+        Text(
+            text = stringResource(R.string.app_subtitle),
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
     }
 }
 

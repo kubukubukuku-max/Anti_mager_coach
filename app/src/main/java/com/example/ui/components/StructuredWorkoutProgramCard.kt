@@ -51,6 +51,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -122,6 +123,11 @@ object WorkoutSetTimerParser {
         val mins = safe / 60
         val secs = safe % 60
         return "%02d:%02d".format(mins, secs)
+    }
+
+    fun computeRemainingSeconds(endEpochMs: Long, nowEpochMs: Long): Int {
+        if (endEpochMs <= nowEpochMs) return 0
+        return ((endEpochMs - nowEpochMs + 999L) / 1000L).toInt()
     }
 }
 
@@ -315,6 +321,9 @@ fun StructuredWorkoutProgramCard(
     var activeRestExerciseName by remember(program.judulSesi, todayStatus) {
         mutableStateOf<String?>(null)
     }
+    var restEndEpochMs by remember(program.judulSesi, todayStatus) {
+        mutableLongStateOf(0L)
+    }
     var restRemainingSeconds by remember(program.judulSesi, todayStatus) {
         mutableIntStateOf(0)
     }
@@ -326,15 +335,18 @@ fun StructuredWorkoutProgramCard(
     }
 
     LaunchedEffect(timerSessionId) {
-        if (timerSessionId == 0) return@LaunchedEffect
-        while (restRemainingSeconds > 0) {
-            delay(1_000L)
-            if (restRemainingSeconds > 0) {
-                restRemainingSeconds -= 1
-                if (restRemainingSeconds == 0) {
-                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                }
+        if (timerSessionId == 0 || restEndEpochMs <= 0L) return@LaunchedEffect
+        while (true) {
+            val remaining = WorkoutSetTimerParser.computeRemainingSeconds(
+                endEpochMs = restEndEpochMs,
+                nowEpochMs = System.currentTimeMillis()
+            )
+            restRemainingSeconds = remaining
+            if (remaining <= 0) {
+                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                break
             }
+            delay(250L)
         }
     }
     val accentColor = when {
@@ -489,13 +501,18 @@ fun StructuredWorkoutProgramCard(
                             accentColor = accentColor,
                             softContainer = softContainer,
                             onAdd15Seconds = {
-                                restRemainingSeconds += 15
+                                val now = System.currentTimeMillis()
+                                val currentEnd = if (restEndEpochMs > now) restEndEpochMs else now
+                                restEndEpochMs = currentEnd + 15_000L
+                                restRemainingSeconds = WorkoutSetTimerParser.computeRemainingSeconds(
+                                    endEpochMs = restEndEpochMs,
+                                    nowEpochMs = now
+                                )
                                 restTotalSeconds += 15
-                                if (restRemainingSeconds == 15) {
-                                    timerSessionId++
-                                }
+                                timerSessionId++
                             },
                             onDismiss = {
+                                restEndEpochMs = 0L
                                 restRemainingSeconds = 0
                                 restTotalSeconds = 0
                                 activeRestExerciseName = null
@@ -523,7 +540,9 @@ fun StructuredWorkoutProgramCard(
                                     currentSet + setNumber
                                 }
                                 if (!wasChecked && restSec > 0) {
+                                    val now = System.currentTimeMillis()
                                     activeRestExerciseName = exercise.namaGerakan
+                                    restEndEpochMs = now + restSec * 1_000L
                                     restRemainingSeconds = restSec
                                     restTotalSeconds = restSec
                                     timerSessionId++

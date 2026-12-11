@@ -66,7 +66,7 @@ private val BACKUP_OPEN_MIME_TYPES = arrayOf(
 @Composable
 fun BackupRestoreCard(
     currentSessionsCount: Int,
-    onBuildBackupJson: () -> String,
+    onBuildBackupJson: suspend () -> String,
     onParseBackupJson: (String) -> Result<AppBackupSnapshot>,
     onConfirmRestore: (AppBackupSnapshot, BackupImportMode, (Boolean, String) -> Unit) -> Unit,
     onShowMessage: (String) -> Unit,

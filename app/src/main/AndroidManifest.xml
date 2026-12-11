@@ -67,9 +67,13 @@
             </intent-filter>
         </activity-alias>
 
-        <!-- Daily Workout Reminder Receiver & Boot Rescheduler -->
+        <!-- Daily Workout Reminder Receiver (internal AlarmManager only) & Boot Rescheduler -->
         <receiver
             android:name=".ReminderReceiver"
+            android:exported="false" />
+
+        <receiver
+            android:name=".ReminderBootReceiver"
             android:exported="true"
             android:permission="android.permission.RECEIVE_BOOT_COMPLETED">
             <intent-filter>

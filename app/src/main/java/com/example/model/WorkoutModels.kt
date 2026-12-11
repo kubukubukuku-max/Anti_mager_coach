@@ -61,6 +61,7 @@ data class WorkoutSession(
 data class WorkoutInsights(
     val daysSinceLastWorkout: Int? = null,
     val consecutiveActiveDays: Int = 0,
+    val smartStreakDays: Int = 0,
     val lastSession: WorkoutSession? = null,
     val isLowerBodyFatigued: Boolean = false,
     val lowerBodyFatigueSource: WorkoutSession? = null,

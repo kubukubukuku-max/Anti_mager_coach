@@ -1,9 +1,12 @@
 package com.example
 
+import android.content.Intent
 import com.example.model.AthleteProfile
 import com.example.model.IndonesianDayOfWeek
 import com.example.model.RoutineOffDayTreatment
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.time.LocalDate
 
@@ -46,5 +49,15 @@ class ReminderNotificationTest {
         val copy = NotificationHelper.resolveDailyReminderCopy(profile, today = thursday)
         assertEquals(NotificationHelper.OFF_DAY_MOBILITY_TITLE, copy.title)
         assertEquals(NotificationHelper.OFF_DAY_MOBILITY_BODY, copy.body)
+    }
+
+    @Test
+    fun reminderBootReceiverOnlyAcceptsRecognizedBootOrPackageActions() {
+        assertTrue(ReminderBootReceiver.isSupportedBootAction(Intent.ACTION_BOOT_COMPLETED))
+        assertTrue(ReminderBootReceiver.isSupportedBootAction(Intent.ACTION_LOCKED_BOOT_COMPLETED))
+        assertTrue(ReminderBootReceiver.isSupportedBootAction(Intent.ACTION_MY_PACKAGE_REPLACED))
+        assertFalse(ReminderBootReceiver.isSupportedBootAction(null))
+        assertFalse(ReminderBootReceiver.isSupportedBootAction(""))
+        assertFalse(ReminderBootReceiver.isSupportedBootAction("com.example.SPOOFED_REMINDER"))
     }
 }

@@ -17,50 +17,67 @@ import kotlinx.coroutines.launch
 import java.util.Calendar
 
 /**
- * Receives scheduled daily reminder alarms (schedule-aware via [AthleteProfile]) and
- * device boot broadcasts to restore daily reminders automatically after reboot.
+ * Receives internal AlarmManager triggers for daily reminders (`exported="false"` in AndroidManifest).
  */
 class ReminderReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent?) {
         val appContext = context.applicationContext
-        val action = intent?.action
         val pendingResult = goAsync()
 
         CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
             try {
                 val repository = WorkoutRepository(appContext)
-                when (action) {
-                    Intent.ACTION_BOOT_COMPLETED,
-                    Intent.ACTION_LOCKED_BOOT_COMPLETED,
-                    Intent.ACTION_MY_PACKAGE_REPLACED -> {
-                        val settings = repository.reminderSettingsFlow.first()
-                        if (settings.enabled) {
-                            ReminderScheduler(appContext).scheduleDailyReminder(
-                                hour = settings.hour,
-                                minute = settings.minute
-                            )
-                        }
-                    }
-                    else -> {
-                        val profile = repository.getAthleteProfileOnce()
-                        val copy = NotificationHelper.resolveDailyReminderCopy(profile)
-                        NotificationHelper.showWorkoutNotification(
-                            context = appContext,
-                            title = copy.title,
-                            body = copy.body
-                        )
-                    }
-                }
+                val profile = repository.getAthleteProfileOnce()
+                val copy = NotificationHelper.resolveDailyReminderCopy(profile)
+                NotificationHelper.showWorkoutNotification(
+                    context = appContext,
+                    title = copy.title,
+                    body = copy.body
+                )
             } catch (_: Exception) {
-                if (action != Intent.ACTION_BOOT_COMPLETED &&
-                    action != Intent.ACTION_LOCKED_BOOT_COMPLETED &&
-                    action != Intent.ACTION_MY_PACKAGE_REPLACED
-                ) {
-                    NotificationHelper.showWorkoutNotification(appContext)
-                }
+                NotificationHelper.showWorkoutNotification(appContext)
             } finally {
                 pendingResult.finish()
             }
+        }
+    }
+}
+
+/**
+ * Restores scheduled daily reminders after device reboot or app update without ever posting notifications
+ * on unrecognized actions.
+ */
+class ReminderBootReceiver : BroadcastReceiver() {
+    override fun onReceive(context: Context, intent: Intent?) {
+        val action = intent?.action
+        if (!isSupportedBootAction(action)) return
+
+        val appContext = context.applicationContext
+        val pendingResult = goAsync()
+
+        CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
+            try {
+                val repository = WorkoutRepository(appContext)
+                val settings = repository.reminderSettingsFlow.first()
+                if (settings.enabled) {
+                    ReminderScheduler(appContext).scheduleDailyReminder(
+                        hour = settings.hour,
+                        minute = settings.minute
+                    )
+                }
+            } catch (_: Exception) {
+                // Non-fatal: reminder will still be rescheduled on next app launch
+            } finally {
+                pendingResult.finish()
+            }
+        }
+    }
+
+    companion object {
+        fun isSupportedBootAction(action: String?): Boolean {
+            return action == Intent.ACTION_BOOT_COMPLETED ||
+                action == Intent.ACTION_LOCKED_BOOT_COMPLETED ||
+                action == Intent.ACTION_MY_PACKAGE_REPLACED
         }
     }
 }
